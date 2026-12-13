@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.split_task import CANARY_GUID, tree_hash  # noqa: E402
 
 BENCHMARK = "ladderbench"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 EXCLUDED_ROW = re.compile(r"^\|\s*`([a-z0-9-]+/[a-z0-9-]+)`\s*\|", re.M)
 
