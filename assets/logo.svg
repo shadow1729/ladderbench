@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 120" width="400" height="120">
+  <defs>
+    <linearGradient id="grad1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#6366f1;stop-opacity:1" />
+      <stop offset="50%" style="stop-color:#8b5cf6;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#ec4899;stop-opacity:1" />
+    </linearGradient>
+    <linearGradient id="grad2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" style="stop-color:#6366f1;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#06b6d4;stop-opacity:1" />
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="3" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Ladder icon -->
+  <g filter="url(#glow)">
+    <!-- Rails -->
+    <path d="M40,15 Q40,8 48,8 L152,8 Q160,8 160,15 L160,105 Q160,112 152,112 L48,112 Q40,112 40,105 Z"
+          fill="url(#grad1)" stroke="#fff" stroke-width="1" opacity="0.9"/>
+    <path d="M240,15 Q240,8 248,8 L352,8 Q360,8 360,15 L360,105 Q360,112 352,112 L248,112 Q240,112 240,105 Z"
+          fill="url(#grad1)" stroke="#fff" stroke-width="1" opacity="0.9"/>
+
+    <!-- Rungs -->
+    <g fill="#fff" opacity="0.95">
+      <rect x="35" y="25" width="170" height="6" rx="3"/>
+      <rect x="35" y="45" width="170" height="6" rx="3"/>
+      <rect x="35" y="65" width="170" height="6" rx="3"/>
+      <rect x="35" y="85" width="170" height="6" rx="3"/>
+    </g>
+
+    <!-- Measurement markers on right rail -->
+    <g fill="#fff" opacity="0.8">
+      <circle cx="360" cy="30" r="4"/>
+      <circle cx="360" cy="55" r="4"/>
+      <circle cx="360" cy="80" r="4"/>
+      <circle cx="360" cy="105" r="4"/>
+    </g>
+
+    <!-- Arrow pointing up between rails -->
+    <polygon points="195,105 205,85 215,105" fill="url(#grad2)" opacity="0.9"/>
+    <polygon points="195,85 205,65 215,85" fill="url(#grad2)" opacity="0.7"/>
+    <polygon points="195,65 205,45 215,65" fill="url(#grad2)" opacity="0.5"/>
+  </g>
+
+  <!-- Text -->
+  <text x="200" y="135" font-family="system-ui, -apple-system, sans-serif" font-size="32" font-weight="700"
+        fill="url(#grad2)" text-anchor="middle" letter-spacing="1.5">LADDERBENCH</text>
+
+  <!-- Subtitle -->
+  <text x="200" y="160" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="400"
+        fill="#64748b" text-anchor="middle" letter-spacing="0.5">calibrated difficulty · held-out evaluation</text>
+</svg>
