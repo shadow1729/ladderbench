@@ -1,0 +1,8 @@
+name,value,unit,note
+GM_earth,398600441500000.0,m^3/s^2,gravity field model
+a_earth,6378136.3,m,gravity field model reference radius
+GM_sun,1.3271244004127942e+20,m^3/s^2,
+GM_moon,4902800118000.0,m^3/s^2,
+GM_venus,324858592000000.0,m^3/s^2,Venus system
+GM_mars,42828375816000.0,m^3/s^2,Mars system
+GM_jupiter,1.267127641e+17,m^3/s^2,Jupiter system

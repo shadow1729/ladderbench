@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Audit every public task half
+        run: python tools/audit_public.py --all benchmark/tasks
+
+      - name: Validate the published record format
+        run: python tools/check_results.py examples/runs.jsonl --strict
+
+      - name: Validate the pilot record set
+        run: |
+          python tools/check_results.py results/pilot/runs.jsonl \
+            --strict --tasks benchmark/tasks
+
+      - name: Report demo
+        run: |
+          python -m harness.report examples/runs.jsonl \
+            --ladder examples/ladder.json

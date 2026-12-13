@@ -1,0 +1,41 @@
+# Private evaluation material — never commit
+tasks-private/
+**/private/
+**/expected*.json
+**/expected*.csv
+**/answer*
+**/*.npz
+**/*.h5
+**/*.parquet
+
+# Secrets and local state
+.env
+.env.*
+*.db
+*.sqlite
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# OS
+.DS_Store
+
+# LaTeX build products
+paper/*.aux
+paper/*.log
+paper/*.pdf
+paper/*.out
+
+# Held-out grading material
+benchmark/private/
+
+# The public task tree is publishable by construction: the splitter puts only
+# solver-visible files there and everything else in benchmark/private/. Override
+# the blanket data patterns above so task inputs are actually committed.
+!benchmark/tasks/**
+
