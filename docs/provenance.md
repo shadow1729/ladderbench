@@ -16,7 +16,7 @@ shown to a reviewer without publishing the tasks themselves.
 | Rejected candidates | private archive | no |
 | Generator, solution, verifier | `benchmark/private/<slug>/` | no |
 | Fingerprint of the archive | `provenance/archive-fingerprint.json` | yes |
-| Task hashes per release | `benchmark/tasks/*/MANIFEST.json` | yes |
+| Task hashes per release | `results/v0.1.0/FROZEN.json` and `benchmark/tasks/*/MANIFEST.json` | yes |
 | Counts of candidates, passes and rejections | this file, results section | yes |
 
 The archive is the evidence. The fingerprint is the receipt. The counts are what
@@ -51,13 +51,14 @@ later date, exactly which files existed and that they have not changed.
 Fill this in when the set is frozen:
 
 ```
-Candidates authored      :  N
+Candidates authored      :  TODO
 Passed the gate          :  13
-Rejected before freeze   :  N  (by reason: unreachable target, competent
+Rejected before freeze   :  TODO (by reason: unreachable target, competent
                                 baseline cleared the bar, shortcut probe above
                                 the cap, verifier defect, duplicate family)
-Excluded after runs      :  N  (by audit prong)
-Frozen release           :  v0.1.0, <date>
+Excluded before runs     :  1  (engineering/p1-parwh-probe: no pass threshold)
+Excluded after runs      :  0  (no post-freeze batch has been run)
+Frozen release           :  tasks-v0.1.0, 2026-12-13 (12 scored tasks)
 ```
 
 An honest rejection count is worth more than a large one. A set with no
