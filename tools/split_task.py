@@ -43,11 +43,18 @@ def _clean(entries: list[Path]) -> list[Path]:
 
 
 def tree_hash(root: Path) -> str:
-    """SHA-256 over every file in ``root``, excluding the manifest itself."""
+    """SHA-256 over every tracked file in ``root``.
+
+    The manifest itself and editor/runtime noise (``__pycache__``, ``.DS_Store``,
+    VCS metadata) are excluded so committing a private bundle does not depend on
+    local bytecode caches.
+    """
 
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.name == "MANIFEST.json":
+            continue
+        if any(part in NOISE for part in path.relative_to(root).parts):
             continue
         relative = path.relative_to(root).as_posix()
         digest.update(relative.encode("utf-8"))

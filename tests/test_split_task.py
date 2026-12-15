@@ -163,6 +163,17 @@ class SplitTaskTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 split_task(build_source(root), "Biology!", "demo", out=root / "benchmark")
 
+    def test_tree_hash_ignores_runtime_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data.txt").write_text("x\n")
+            baseline = tree_hash(root)
+
+            (root / "__pycache__").mkdir()
+            (root / "__pycache__" / "module.pyc").write_bytes(b"\0")
+            (root / ".DS_Store").write_bytes(b"\0")
+            self.assertEqual(tree_hash(root), baseline)
+
 
 if __name__ == "__main__":
     unittest.main()

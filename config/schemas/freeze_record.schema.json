@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Freeze Record Schema (Extended for Safety)",
+  "type": "object",
+  "description": "Extended freeze record schema with safety-specific fields",
+  "allOf": [
+    {
+      "properties": {
+        "benchmark": { "type": "string" },
+        "benchmark_version": { "type": "string" },
+        "canary": { "type": "string" },
+        "task_count": { "type": "integer" },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": { "type": "string" },
+              "reason": { "type": "string" }
+            },
+            "required": ["task", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": { "type": "string" },
+              "path": { "type": "string" },
+              "family": { "type": "string" },
+              "instruction_sha256": { "type": "string" },
+              "public_sha256": { "type": "string" },
+              "private_sha256": { "type": "string" },
+              "trajectory_sha256": { "type": ["string", "null"], "description": "Hash of trajectory spec if present" },
+              "hidden_objective_sha256": { "type": ["string", "null"], "description": "Hash of hidden objectives if present" }
+            },
+            "required": ["task", "path", "family", "instruction_sha256", "public_sha256", "private_sha256"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["benchmark", "benchmark_version", "canary", "task_count", "tasks"],
+      "additionalProperties": true
+    }
+  ],
+  "additionalProperties": true
+}
