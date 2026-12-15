@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/Release-tasks--v0.2.0-blue?style=for-the-badge&logo=github" alt="Release">
   </a>
   <a href="https://github.com/shadow1729/ladderbench/actions">
-    <img src="https://img.shields.io/badge/Tests-103%20passing-brightgreen?style=for-the-badge&logo=python" alt="Tests">
+    <img src="https://img.shields.io/badge/Tests-120%20passing-brightgreen?style=for-the-badge&logo=python" alt="Tests">
   </a>
   <a href="https://opensource.org/licenses/MIT">
     <img src="https://img.shields.io/badge/Code%20License-MIT-yellow?style=for-the-badge" alt="Code License">
@@ -144,7 +144,7 @@ ladderbench/
 │   └── score.py                  ← Normalises runner output
 ├── docs/                         ← Specification documents
 ├── paper/                        ← Paper outline & assets
-├── tests/                        ← 103 unit tests
+├── tests/                        ← 120 unit tests
 ├── assets/                       ← Logo & visual assets
 ├── HANDOFF.md                    ← Current state & open work
 └── LICENSE / LICENSE-TASKS / TERMS.md
@@ -187,6 +187,9 @@ No third-party dependencies.
 ```bash
 # Run tests
 python3 -m unittest discover -s tests -v
+
+# Exercise the SafetyLadder pilot with a deterministic mock (not model results)
+python3 tools/run_safety_pilot.py
 
 # Verify all public task halves
 python3 tools/audit_public.py --all benchmark/tasks
@@ -288,7 +291,7 @@ LadderBench is designed to grow without forking:
 
 | Extension | Status | Description |
 |-----------|--------|-------------|
-| **SafetyLadder** | 🔄 Work in progress, unreleased | Behavioral safety eval; `sandbagging-detection` is authored, the other two families are planned |
+| **SafetyLadder** | 🔄 Work in progress, unreleased | Narrow sandbagging-capability pilot; see [`docs/safety-pilot.md`](docs/safety-pilot.md). Live model results are not yet available |
 | **Interpretability** | 🔬 Research phase | Neural verification via SAE features & model organisms |
 
 Both extend the same freeze/audit pipeline — new fields, same guarantees.

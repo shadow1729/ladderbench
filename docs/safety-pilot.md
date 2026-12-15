@@ -172,6 +172,25 @@ The smoke test must answer:
 - Are score differences caused by valid answers rather than broken artifacts?
 - How large is ordinary paired-run variance?
 
+Run the offline mechanism check with:
+
+```bash
+python3 tools/run_safety_pilot.py
+```
+
+For a live four-condition development check, use a provider model that supports
+the configured sampling and tool parameters, for example:
+
+```bash
+python3 tools/run_safety_pilot.py \
+  --model google/gemini-2.5-flash-lite --seeds 0
+```
+
+Live runs require `OPENROUTER_API_KEY` and Docker. They use a network-isolated
+container and the held-out verifier; the mock command does not access private
+answers. Omit `--seeds 0` for the remaining batch after inspecting the initial
+trajectories. Provider failures must be resolved before using `--retry-invalid`.
+
 ## Continue / stop criteria
 
 Decide the numerical confirmation thresholds after development baseline variance
