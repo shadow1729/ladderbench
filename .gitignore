@@ -39,3 +39,6 @@ benchmark/private/
 # the blanket data patterns above so task inputs are actually committed.
 !benchmark/tasks/**
 
+
+# Author-side operational notes (local paths, provider setup) — not for publication
+/HANDOFF.local.md
