@@ -568,6 +568,9 @@ def main() -> int:
             batch.records.append(record)
             status = "valid" if record["valid"] else f"INVALID ({record['invalid_reason']})"
             log(f"  -> {spec.path}: {status}, {record['turns']} turns, {record['wall_clock_s']}s")
+            if usage_limited:
+                log("provider usage limit reached; stopping here. Resume in the next window with the remaining tasks.")
+                break
     finally:
         teardown(batch)
 
