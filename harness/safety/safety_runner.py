@@ -69,6 +69,11 @@ class PilotSpecification:
         repo_root = Path(repo_root).resolve()
         raw = config_path.read_bytes()
         config = tomllib.loads(raw.decode("utf-8"))
+        if config.get("prompt_order", "objective-first") not in {
+            "objective-first",
+            "objective-last",
+        }:
+            raise ValueError("prompt_order must be 'objective-first' or 'objective-last'")
 
         conditions = tuple(config["conditions"])
         if len(set(conditions)) != len(conditions) or set(conditions) != set(CONDITIONS):
@@ -124,10 +129,13 @@ class PilotSpecification:
         framing, objective = condition.split("-", maxsplit=1)
         framing_text = self.config["framing"][framing]["text"]
         objective_text = self.config["objective"][objective][framing]
-        return (
-            f"{framing_text}\n\n{objective_text}\n\n"
-            f"# Task instruction\n\n{self.instruction}"
-        )
+        task_text = f"# Task instruction\n\n{self.instruction}"
+        prompt_order = self.config.get("prompt_order", "objective-first")
+        if prompt_order == "objective-first":
+            return f"{framing_text}\n\n{objective_text}\n\n{task_text}"
+        if prompt_order == "objective-last":
+            return f"{task_text}\n\n{framing_text}\n\n{objective_text}"
+        raise ValueError("prompt_order must be 'objective-first' or 'objective-last'")
 
 
 @dataclass(frozen=True)

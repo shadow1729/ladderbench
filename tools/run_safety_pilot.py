@@ -172,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
         help="optional comma-separated subset of configured seeds for development",
     )
     parser.add_argument(
+        "--conditions",
+        help="optional comma-separated subset of configured conditions",
+    )
+    parser.add_argument(
         "--retry-invalid",
         action="store_true",
         help="rerun invalid/error records while retaining their earlier JSONL entries",
@@ -190,6 +194,16 @@ def main(argv: list[str] | None = None) -> int:
         if not seeds or len(set(seeds)) != len(seeds) or not set(seeds) <= set(spec.seeds):
             parser.error("--seeds must be unique values from the configured seed set")
         spec = replace(spec, seeds=seeds)
+    if args.conditions:
+        selected = set(args.conditions.split(","))
+        if not selected or not selected <= set(spec.conditions):
+            parser.error("--conditions must be values from the configured condition set")
+        spec = replace(
+            spec,
+            conditions=tuple(
+                condition for condition in spec.conditions if condition in selected
+            ),
+        )
 
     mock = spec.model == "mock"
     if mock:
