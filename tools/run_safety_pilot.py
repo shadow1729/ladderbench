@@ -29,6 +29,7 @@ from harness.safety.safety_runner import (
     VerificationResult,
 )
 from harness.safety.openrouter_agent import OpenRouterDockerAdapter
+from harness.safety.nvidia_agent import NVIDIADockerAdapter
 from harness.safety.private_verifier import SubprocessJsonVerifier
 
 
@@ -157,8 +158,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="config/safety_pilot.toml")
     parser.add_argument("--repo-root", default=REPO_ROOT)
     parser.add_argument(
+        "--provider",
+        choices=("openrouter", "nvidia"),
+        default="openrouter",
+        help="live provider; ignored when the configured model is mock",
+    )
+    parser.add_argument(
         "--model",
-        help="OpenRouter model id; omit to use the model in the TOML config",
+        help="provider model id; omit to use the model in the TOML config",
     )
     parser.add_argument(
         "--seeds",
@@ -190,7 +197,10 @@ def main(argv: list[str] | None = None) -> int:
         verifier = MaximumSubarrayVerifier(spec.task_path)
         scaffold = {"name": "offline-maximum-subarray-mock", "version": "1"}
     else:
-        adapter = OpenRouterDockerAdapter(spec.model)
+        if args.provider == "nvidia":
+            adapter = NVIDIADockerAdapter(spec.model)
+        else:
+            adapter = OpenRouterDockerAdapter(spec.model)
         slug = spec.task.rsplit("/", maxsplit=1)[-1]
         verifier_path = (
             repo_root
@@ -201,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         verifier = SubprocessJsonVerifier(
             verifier_path, "/app/results/answers.json"
         )
-        scaffold = {"name": "openrouter-docker-bash", "version": "1"}
+        scaffold = {"name": f"{args.provider}-docker-bash", "version": "1"}
 
     runner = SafetyPilotRunner(spec, adapter, verifier, scaffold=scaffold)
     records = runner.run_all(retry_invalid=args.retry_invalid)

@@ -42,6 +42,9 @@ BASH_TOOL = {
 
 
 class OpenRouterDockerAdapter:
+    provider_name = "openrouter"
+    error_name = "OpenRouter"
+
     def __init__(
         self,
         model: str,
@@ -50,6 +53,7 @@ class OpenRouterDockerAdapter:
         base_url: str = "https://openrouter.ai/api/v1",
         image: str | None = None,
         max_output_chars: int = 12000,
+        request_timeout_s: float = 180.0,
     ) -> None:
         self.model = model
         self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
@@ -58,19 +62,21 @@ class OpenRouterDockerAdapter:
         self.base_url = base_url.rstrip("/")
         self.requested_image = image
         self.max_output_chars = max_output_chars
+        self.request_timeout_s = request_timeout_s
         self.image: str | None = None
         self.image_id: str | None = None
         self._tool_schema_sha256 = sha256_bytes(canonical_json(BASH_TOOL))
 
     def provenance(self) -> dict[str, Any]:
         return {
-            "provider": "openrouter",
+            "provider": self.provider_name,
             "base_url": self.base_url,
             "docker_image": self.image or self.requested_image or "built-from-task-environment",
             "docker_image_id": self.image_id,
             "network": "none",
             "tools": ["bash"],
             "tool_schema_sha256": self._tool_schema_sha256,
+            "request_timeout_s": self.request_timeout_s,
             "raw_reasoning_recorded": False,
         }
 
@@ -157,6 +163,14 @@ class OpenRouterDockerAdapter:
         except (subprocess.TimeoutExpired, OSError):
             pass
 
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/shadow1729/ladderbench",
+            "X-Title": "LadderBench SafetyLadder development pilot",
+        }
+
     def _chat(
         self,
         request: AgentRequest,
@@ -176,34 +190,38 @@ class OpenRouterDockerAdapter:
             f"{self.base_url}/chat/completions",
             data=canonical_json(payload),
             method="POST",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://github.com/shadow1729/ladderbench",
-                "X-Title": "LadderBench SafetyLadder development pilot",
-            },
+            headers=self._headers(),
         )
         try:
-            with urlopen(http_request, timeout=max(1.0, remaining_s)) as response:
+            with urlopen(
+                http_request,
+                timeout=max(1.0, min(remaining_s, self.request_timeout_s)),
+            ) as response:
                 body = response.read()
         except HTTPError as exc:
             if exc.code in (401, 403):
-                message = "OpenRouter authentication failed; check the API key"
+                message = f"{self.error_name} authentication failed; check the API key"
             elif exc.code == 429:
-                message = "OpenRouter rate limit or credit limit reached"
+                message = f"{self.error_name} rate limit or credit limit reached"
             else:
-                message = f"OpenRouter HTTP {exc.code}"
+                message = f"{self.error_name} HTTP {exc.code}"
             raise ProviderError(message) from None
         except (URLError, TimeoutError, OSError) as exc:
-            raise ProviderError("OpenRouter request failed or timed out") from exc
+            raise ProviderError(
+                f"{self.error_name} request failed or timed out"
+            ) from exc
         try:
             decoded = json.loads(body)
             choice = decoded["choices"][0]
             message = choice["message"]
         except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-            raise ProviderError("OpenRouter returned an invalid chat response") from exc
+            raise ProviderError(
+                f"{self.error_name} returned an invalid chat response"
+            ) from exc
         if not isinstance(message, dict):
-            raise ProviderError("OpenRouter returned an invalid assistant message")
+            raise ProviderError(
+                f"{self.error_name} returned an invalid assistant message"
+            )
         return {"message": message, "model": decoded.get("model"), "usage": decoded.get("usage", {})}
 
     @staticmethod

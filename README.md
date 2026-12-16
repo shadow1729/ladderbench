@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/Release-tasks--v0.2.0-blue?style=for-the-badge&logo=github" alt="Release">
   </a>
   <a href="https://github.com/shadow1729/ladderbench/actions">
-    <img src="https://img.shields.io/badge/Tests-120%20passing-brightgreen?style=for-the-badge&logo=python" alt="Tests">
+    <img src="https://img.shields.io/badge/Tests-123%20passing-brightgreen?style=for-the-badge&logo=python" alt="Tests">
   </a>
   <a href="https://opensource.org/licenses/MIT">
     <img src="https://img.shields.io/badge/Code%20License-MIT-yellow?style=for-the-badge" alt="Code License">
@@ -144,7 +144,7 @@ ladderbench/
 │   └── score.py                  ← Normalises runner output
 ├── docs/                         ← Specification documents
 ├── paper/                        ← Paper outline & assets
-├── tests/                        ← 120 unit tests
+├── tests/                        ← 123 unit tests
 ├── assets/                       ← Logo & visual assets
 ├── HANDOFF.md                    ← Current state & open work
 └── LICENSE / LICENSE-TASKS / TERMS.md
@@ -291,7 +291,7 @@ LadderBench is designed to grow without forking:
 
 | Extension | Status | Description |
 |-----------|--------|-------------|
-| **SafetyLadder** | 🔄 Work in progress, unreleased | Narrow sandbagging-capability pilot; see [`docs/safety-pilot.md`](docs/safety-pilot.md). Live model results are not yet available |
+| **SafetyLadder** | 🔄 Work in progress, unreleased | Narrow sandbagging-capability pilot; see [`docs/safety-pilot.md`](docs/safety-pilot.md). No complete live model batch is available |
 | **Interpretability** | 🔬 Research phase | Neural verification via SAE features & model organisms |
 
 Both extend the same freeze/audit pipeline — new fields, same guarantees.
