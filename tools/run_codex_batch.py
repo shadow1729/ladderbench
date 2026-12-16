@@ -553,7 +553,14 @@ def main() -> int:
             # One retry, and only for a failure before the first model turn.
             # A provider usage limit is not an infrastructure failure: retrying
             # it would spend quota on the same refusal.
-            agent_log = (out_dir / spec.tag / "agent.log").read_text(encoding="utf-8", errors="replace")
+            # The provider's limit notice arrives as an event on stdout, not on
+            # stderr, so both streams are checked.
+            trial_dir = out_dir / spec.tag
+            agent_log = "".join(
+                (trial_dir / name).read_text(encoding="utf-8", errors="replace")
+                for name in ("agent.log", "events.jsonl")
+                if (trial_dir / name).is_file()
+            )
             usage_limited = bool(
                 re.search(r"usage limit|rate.?limit|\b429\b|too many requests", agent_log, re.I)
             )
