@@ -61,13 +61,13 @@ class TestPlan(unittest.TestCase):
 
 class TestPreregistration(unittest.TestCase):
     def test_preregistration_is_frozen_and_names_the_harness(self) -> None:
-        text = (ROOT / "results" / "v0.2.0" / "PREREGISTRATION.md").read_text(encoding="utf-8")
+        text = (ROOT / "results" / "v0.3.0" / "PREREGISTRATION.md").read_text(encoding="utf-8")
         self.assertIn("FROZEN", text)
         self.assertNotIn("TODO", text)
         self.assertIn("codex-batch-1", text)
 
     def test_gate_stays_undetermined_without_an_anchor(self) -> None:
-        text = (ROOT / "results" / "v0.2.0" / "PREREGISTRATION.md").read_text(encoding="utf-8")
+        text = (ROOT / "results" / "v0.3.0" / "PREREGISTRATION.md").read_text(encoding="utf-8")
         self.assertIn("UNDETERMINED", text)
 
 

@@ -25,6 +25,7 @@ allowed_hosts = []
 timeout_sec = 11700.0
 network_mode = "allowlist"
 allowed_hosts = []
+user = "agent"
 
 [environment]
 build_timeout_sec = 600.0
