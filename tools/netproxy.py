@@ -99,6 +99,11 @@ def handle(conn: socket.socket) -> None:
             print(f"FAIL {host}:{port} {error}", file=sys.stderr, flush=True)
             conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             return
+        # ``timeout=30`` above is for TCP connection establishment only. Python
+        # leaves it on the socket as a read timeout; without clearing it, a
+        # 30-second pause between upstream chunks would close the tunnel and
+        # truncate a long SSE/model response as an unexpected EOF.
+        upstream.settimeout(None)
         print(f"ALLOW {host}:{port}", file=sys.stderr, flush=True)
         conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         thread = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
