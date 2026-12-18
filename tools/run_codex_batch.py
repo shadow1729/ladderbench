@@ -547,7 +547,7 @@ def git_commit() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "--version", default="v0.3.0", help="results directory of the release (default: v0.3.0)"
+        "--version", default="v0.3.1", help="results directory of the release (default: v0.3.1)"
     )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
