@@ -32,7 +32,8 @@ results/
 │   ├── AUDIT.md
 │   └── EXCLUSIONS.md
 ├── agy-batch-1/        Antigravity CLI batch preregistration
-└── pilot/              pre-freeze exploratory runs; NOT a release
+├── pilot/              pre-freeze exploratory runs; NOT a release
+└── safety/             SafetyLadder development artifacts; NOT a release
 ```
 
 Read the format in `docs/results-format.md`. In short:
@@ -50,6 +51,10 @@ Read the format in `docs/results-format.md`. In short:
 the preregistration existed. They are published with `gate =
 UNDERDETERMINED` and `audit = pending`, and they are never cited as a version
 result. See `pilot/README.md` for exactly which tasks they cover.
+
+`safety/` holds SafetyLadder development records and pilot reports, including
+the creative red-team development summary. They are not part of any LadderBench
+task or results release and carry no tag; see `docs/safety-pilot.md`.
 
 ## Current state
 

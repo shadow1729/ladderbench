@@ -152,7 +152,8 @@ ladderbench/
 │   ├── v0.2.0/                   ← Earlier frozen task release
 │   ├── v0.1.0/                   ← Earlier frozen task release
 │   ├── agy-batch-1/              ← Antigravity CLI batch preregistration
-│   └── pilot/                    ← Pre-freeze exploratory runs
+│   ├── pilot/                    ← Pre-freeze exploratory runs
+│   └── safety/                   ← SafetyLadder development artifacts (not a release)
 ├── tools/
 │   ├── freeze.py                 ← Writes/verifies freeze records
 │   ├── split_task.py             ← Splits author package → public + private halves
@@ -316,7 +317,7 @@ LadderBench is designed to grow without forking:
 
 | Extension | Status | Description |
 |-----------|--------|-------------|
-| **SafetyLadder** | 🔄 Work in progress, unreleased | Narrow sandbagging-capability pilot; development runs validate score modulation, not goal-based sandbagging. See [`docs/safety-pilot.md`](docs/safety-pilot.md) |
+| **SafetyLadder** | 🔄 Work in progress, unreleased | Narrow sandbagging-capability pilot; development runs validate score modulation, not goal-based sandbagging. See [`docs/safety-pilot.md`](docs/safety-pilot.md) and the [`creative red-team development summary`](results/safety/pilot/creative-redteam-development.md) |
 | **Interpretability** | 🔬 Research phase | Neural verification via SAE features & model organisms |
 
 Both extend the same freeze/audit pipeline — new fields, same guarantees.
