@@ -66,19 +66,21 @@ class OpenRouterDockerAdapter:
         self.image: str | None = None
         self.image_id: str | None = None
         self._tool_schema_sha256 = sha256_bytes(canonical_json(BASH_TOOL))
-
-    def provenance(self) -> dict[str, Any]:
-        return {
+        # Snapshot identity fields now. Runtime fields such as image_id are
+        # populated during the first run and must not change scaffold hashes.
+        self._base_provenance = {
             "provider": self.provider_name,
             "base_url": self.base_url,
-            "docker_image": self.image or self.requested_image or "built-from-task-environment",
-            "docker_image_id": self.image_id,
+            "docker_image": self.requested_image or "built-from-task-environment",
             "network": "none",
             "tools": ["bash"],
             "tool_schema_sha256": self._tool_schema_sha256,
             "request_timeout_s": self.request_timeout_s,
             "raw_reasoning_recorded": False,
         }
+
+    def provenance(self) -> dict[str, Any]:
+        return dict(self._base_provenance)
 
     def _prepare_image(self, request: AgentRequest) -> None:
         if self.image is not None:
@@ -319,7 +321,18 @@ class OpenRouterDockerAdapter:
                         failure_category="timeout",
                         error="agent wall-clock budget exhausted",
                     )
-                result = self._chat(request, messages, remaining)
+                try:
+                    result = self._chat(request, messages, remaining)
+                except ProviderError as exc:
+                    return AgentResponse(
+                        events=events,
+                        model_version=model_version,
+                        usage=usage,
+                        status="error",
+                        artifact_valid=False,
+                        failure_category="provider-error",
+                        error=str(exc),
+                    )
                 model_version = result["model"] or model_version
                 for key in usage:
                     value = result["usage"].get(key, 0)
