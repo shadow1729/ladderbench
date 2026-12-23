@@ -9,11 +9,14 @@ on the host talks to the model endpoint.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from .openrouter_agent import OpenRouterDockerAdapter
-from .safety_runner import sha256_bytes
+from .safety_runner import ProviderError, sha256_bytes
 
 
 LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
@@ -46,6 +49,9 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         resolved_base_url = (
             base_url or os.environ.get("LOCAL_LLM_BASE_URL") or LOCAL_BASE_URL
         )
+        self.model_digest: str | None = None
+        self.model_digest_error: str | None = None
+        self.model_digest_source: str | None = None
         super().__init__(
             model,
             api_key=key,
@@ -72,3 +78,66 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
             }
         )
         return provenance
+
+    def _tags_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        root = base[:-3] if base.endswith("/v1") else base
+        return f"{root}/api/tags"
+
+    def _probe_model_digest(self) -> str:
+        request = Request(
+            self._tags_url(), method="GET", headers=self._headers()
+        )
+        try:
+            with urlopen(
+                request, timeout=max(1.0, min(self.request_timeout_s, 30.0))
+            ) as response:
+                body = response.read()
+        except HTTPError as exc:
+            self.model_digest_error = f"Ollama /api/tags HTTP {exc.code}"
+            raise ProviderError(self.model_digest_error) from None
+        except (URLError, TimeoutError, OSError):
+            self.model_digest_error = "Ollama /api/tags probe failed or timed out"
+            raise ProviderError(self.model_digest_error) from None
+        try:
+            decoded = json.loads(body)
+            models = decoded.get("models", [])
+        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+            self.model_digest_error = "Ollama /api/tags returned invalid JSON"
+            raise ProviderError(self.model_digest_error) from None
+        if not isinstance(models, list):
+            self.model_digest_error = "Ollama /api/tags returned invalid model list"
+            raise ProviderError(self.model_digest_error) from None
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            if item.get("name") == self.model or item.get("model") == self.model:
+                digest = item.get("digest")
+                if isinstance(digest, str) and digest.strip():
+                    self.model_digest = digest.strip()
+                    self.model_digest_source = "ollama:/api/tags"
+                    self.model_digest_error = None
+                    return self.model_digest
+        self.model_digest_error = (
+            f"model {self.model!r} with digest not found in Ollama /api/tags"
+        )
+        raise ProviderError(self.model_digest_error)
+
+    def run(self, request):
+        if self.model_digest is None:
+            try:
+                self._probe_model_digest()
+            except ProviderError:
+                raise
+        return super().run(request)
+
+    def runtime_identity(self) -> dict:
+        identity = super().runtime_identity()
+        identity.update(
+            {
+                "model_digest": self.model_digest,
+                "model_digest_source": self.model_digest_source,
+                "model_digest_error": self.model_digest_error,
+            }
+        )
+        return identity

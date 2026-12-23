@@ -84,6 +84,13 @@ class OpenRouterDockerAdapter:
     def provenance(self) -> dict[str, Any]:
         return dict(self._base_provenance)
 
+    def runtime_identity(self) -> dict[str, Any]:
+        """Runtime-only identity recorded privately; not part of scaffold hash."""
+        return {
+            "container_image": self.image,
+            "container_image_id": self.image_id,
+        }
+
     def _prepare_image(self, request: AgentRequest) -> None:
         if self.image is not None:
             return

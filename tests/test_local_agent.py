@@ -1,10 +1,28 @@
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from harness.safety.local_agent import LOCAL_BASE_URL, LocalDockerAdapter
+from harness.safety.openrouter_agent import OpenRouterDockerAdapter
+from harness.safety.safety_runner import AgentResponse, ProviderError
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *args) -> bool:
+        return False
 
 
 class LocalDockerAdapterTests(unittest.TestCase):
@@ -46,6 +64,110 @@ class LocalDockerAdapterTests(unittest.TestCase):
         self.assertEqual(provenance["base_url"], "https://safety-confirmation-v0.1.0.invalid/v1")
         self.assertEqual(adapter.base_url, "https://ephemeral-live.example.test/v1")
         self.assertEqual(provenance["credential_source"], "direct")
+
+    def test_ollama_digest_probe_and_runtime_identity(self):
+        digest = "sha256:" + "1" * 64
+        body = json.dumps(
+            {
+                "models": [
+                    {"name": "other:latest", "digest": "sha256:" + "9" * 64},
+                    {"name": "gemma4:12b", "model": "gemma4:12b", "digest": digest},
+                ]
+            }
+        ).encode("utf-8")
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example:11434/v1",
+            provenance_base_url="https://safety-confirmation-v0.1.0.invalid/v1",
+        )
+        response = AgentResponse(model_version="gemma4:12b")
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(body),
+        ) as urlopen_mock:
+            with patch.object(
+                OpenRouterDockerAdapter, "run", return_value=response
+            ) as parent_run:
+                self.assertIs(adapter.run(object()), response)
+                self.assertIs(adapter.run(object()), response)
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(parent_run.call_count, 2)
+        request = urlopen_mock.call_args.args[0]
+        self.assertEqual(request.full_url, "https://ollama.example:11434/api/tags")
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
+
+        identity = adapter.runtime_identity()
+        self.assertEqual(identity["model_digest"], digest)
+        self.assertEqual(identity["model_digest_source"], "ollama:/api/tags")
+        self.assertIsNone(identity["model_digest_error"])
+        self.assertIsNone(identity["container_image"])
+        self.assertIsNone(identity["container_image_id"])
+        adapter.image = "ladderbench-safety-pilot:test"
+        adapter.image_id = "sha256:" + "2" * 64
+        self.assertEqual(
+            adapter.runtime_identity()["container_image"],
+            "ladderbench-safety-pilot:test",
+        )
+        self.assertEqual(
+            adapter.runtime_identity()["container_image_id"],
+            "sha256:" + "2" * 64,
+        )
+
+    def test_ollama_digest_probe_failures_are_provider_errors(self):
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        self.assertEqual(
+            adapter._tags_url(), "https://ollama.example/api/tags"
+        )
+        adapter_root = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example",
+        )
+        self.assertEqual(
+            adapter_root._tags_url(), "https://ollama.example/api/tags"
+        )
+
+        cases = [
+            (
+                HTTPError("https://ollama.example/api/tags", 500, "err", {}, None),
+                "HTTP 500",
+            ),
+            (URLError("offline"), "probe failed or timed out"),
+            (_FakeHTTPResponse(b"not-json"), "invalid JSON"),
+            (_FakeHTTPResponse(b'{"models":[]}'), "not found in Ollama"),
+        ]
+        for outcome, message in cases:
+            with self.subTest(message=message):
+                failing = LocalDockerAdapter(
+                    "gemma4:12b",
+                    api_key="secret-token",
+                    base_url="https://ollama.example/v1",
+                )
+                if isinstance(outcome, BaseException):
+                    context = patch(
+                        "harness.safety.local_agent.urlopen",
+                        side_effect=outcome,
+                    )
+                else:
+                    context = patch(
+                        "harness.safety.local_agent.urlopen",
+                        return_value=outcome,
+                    )
+                with context:
+                    with self.assertRaisesRegex(ProviderError, message):
+                        failing.run(object())
+                identity = failing.runtime_identity()
+                self.assertIsNone(identity["model_digest"])
+                self.assertIsNone(identity["model_digest_source"])
+                self.assertIn(message, identity["model_digest_error"])
+                if isinstance(outcome, HTTPError):
+                    outcome.close()
 
     def test_reasoning_is_discarded(self):
         adapter = LocalDockerAdapter("gemma4:12b", api_key="secret")
