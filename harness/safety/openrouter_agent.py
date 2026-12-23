@@ -51,6 +51,7 @@ class OpenRouterDockerAdapter:
         *,
         api_key: str | None = None,
         base_url: str = "https://openrouter.ai/api/v1",
+        provenance_base_url: str | None = None,
         image: str | None = None,
         max_output_chars: int = 12000,
         request_timeout_s: float = 180.0,
@@ -60,6 +61,7 @@ class OpenRouterDockerAdapter:
         if not self.api_key:
             raise ValueError("OPENROUTER_API_KEY is required for live runs")
         self.base_url = base_url.rstrip("/")
+        self.provenance_base_url = (provenance_base_url or base_url).rstrip("/")
         self.requested_image = image
         self.max_output_chars = max_output_chars
         self.request_timeout_s = request_timeout_s
@@ -70,7 +72,7 @@ class OpenRouterDockerAdapter:
         # populated during the first run and must not change scaffold hashes.
         self._base_provenance = {
             "provider": self.provider_name,
-            "base_url": self.base_url,
+            "base_url": self.provenance_base_url,
             "docker_image": self.requested_image or "built-from-task-environment",
             "network": "none",
             "tools": ["bash"],

@@ -35,6 +35,18 @@ class LocalDockerAdapterTests(unittest.TestCase):
             adapter._headers()["Authorization"], "Bearer secret-token"
         )
 
+    def test_provenance_base_url_is_decoupled_from_live_endpoint(self):
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ephemeral-live.example.test/v1",
+            provenance_base_url="https://safety-confirmation-v0.1.0.invalid/v1",
+        )
+        provenance = adapter.provenance()
+        self.assertEqual(provenance["base_url"], "https://safety-confirmation-v0.1.0.invalid/v1")
+        self.assertEqual(adapter.base_url, "https://ephemeral-live.example.test/v1")
+        self.assertEqual(provenance["credential_source"], "direct")
+
     def test_reasoning_is_discarded(self):
         adapter = LocalDockerAdapter("gemma4:12b", api_key="secret")
         public = adapter._public_message(

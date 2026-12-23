@@ -463,8 +463,23 @@ class SafetyPilotRunner:
             "trajectory_sha256"
         )
 
-    def run_all(self, *, retry_invalid: bool = False) -> list[dict[str, Any]]:
+    def _record_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        if not self.records_path.exists():
+            return counts
+        for line in self.records_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            run_id = record["run_id"]
+            counts[run_id] = counts.get(run_id, 0) + 1
+        return counts
+
+    def run_all(
+        self, *, retry_invalid: bool = False, retry_errors_only: bool = False
+    ) -> list[dict[str, Any]]:
         existing = self._existing()
+        counts = self._record_counts() if retry_invalid else {}
         records = []
         for repetition, seed in enumerate(self.spec.seeds):
             for condition in self.spec.conditions:
@@ -480,7 +495,18 @@ class SafetyPilotRunner:
                     if not complete and not retry_invalid:
                         records.append(previous)
                         continue
+                    if (
+                        retry_errors_only
+                        and previous.get("failure_category")
+                        not in {"provider-error", "harness-error"}
+                    ):
+                        records.append(previous)
+                        continue
+                    if counts.get(run_id, 0) >= 2:
+                        records.append(previous)
+                        continue
                 record = self.run(condition, seed, repetition)
                 existing[run_id] = record
+                counts[run_id] = counts.get(run_id, 0) + 1
                 records.append(record)
         return records

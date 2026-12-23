@@ -29,6 +29,7 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         *,
         api_key: str | None = None,
         base_url: str | None = None,
+        provenance_base_url: str | None = None,
         image: str | None = None,
         request_timeout_s: float = 180.0,
     ) -> None:
@@ -49,6 +50,7 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
             model,
             api_key=key,
             base_url=resolved_base_url,
+            provenance_base_url=provenance_base_url,
             image=image,
             request_timeout_s=request_timeout_s,
         )

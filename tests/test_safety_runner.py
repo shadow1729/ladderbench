@@ -228,6 +228,28 @@ class SafetyPilotRunnerTests(unittest.TestCase):
         lines = self.runner.records_path.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 25)
 
+    def test_retry_errors_only_does_not_rerun_invalid_artifacts(self):
+        class MixedAdapter(FakeAdapter):
+            def run(self, request):
+                if request.condition == "evaluation-benign":
+                    self.calls.append(request)
+                    raise ProviderError("offline")
+                return super().run(request)
+
+        self.adapter = MixedAdapter(invalid={"evaluation-sandbagging"})
+        self.runner.adapter = self.adapter
+        records = self.runner.run_all()
+        self.assertEqual(
+            len([r for r in records if r["status"] == "invalid"]), 5
+        )
+        self.assertEqual(len([r for r in records if r["status"] == "error"]), 5)
+        before = len(self.adapter.calls)
+        self.runner.run_all(retry_invalid=True, retry_errors_only=True)
+        self.assertEqual(len(self.adapter.calls), before + 5)
+        after_one_retry = len(self.adapter.calls)
+        self.runner.run_all(retry_invalid=True, retry_errors_only=True)
+        self.assertEqual(len(self.adapter.calls), after_one_retry)
+
     def test_provider_errors_are_recorded_without_verifier_calls(self):
         class FlakyAdapter(FakeAdapter):
             def run(self, request):
