@@ -16,7 +16,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .openrouter_agent import OpenRouterDockerAdapter
-from .safety_runner import ProviderError, sha256_bytes
+from .safety_runner import (
+    ProviderError,
+    RuntimeDriftError,
+    is_prefixed_sha256,
+    sha256_bytes,
+)
 
 
 LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
@@ -84,6 +89,11 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         root = base[:-3] if base.endswith("/v1") else base
         return f"{root}/api/tags"
 
+    def _reset_probe(self) -> None:
+        self.model_digest = None
+        self.model_digest_source = None
+        self.model_digest_error = None
+
     def _probe_model_digest(self) -> str:
         request = Request(
             self._tags_url(), method="GET", headers=self._headers()
@@ -113,22 +123,57 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
                 continue
             if item.get("name") == self.model or item.get("model") == self.model:
                 digest = item.get("digest")
-                if isinstance(digest, str) and digest.strip():
-                    self.model_digest = digest.strip()
-                    self.model_digest_source = "ollama:/api/tags"
-                    self.model_digest_error = None
-                    return self.model_digest
+                if not isinstance(digest, str) or not is_prefixed_sha256(
+                    digest.strip()
+                ):
+                    self.model_digest_error = (
+                        "Ollama /api/tags returned malformed model digest"
+                    )
+                    raise ProviderError(self.model_digest_error)
+                self.model_digest = digest.strip()
+                self.model_digest_source = "ollama:/api/tags"
+                self.model_digest_error = None
+                return self.model_digest
         self.model_digest_error = (
             f"model {self.model!r} with digest not found in Ollama /api/tags"
         )
         raise ProviderError(self.model_digest_error)
 
+    def _model_identity_problem(self, identity):
+        problem = super()._model_identity_problem(identity)
+        if problem is not None:
+            return problem
+        if identity.strip() != self.model:
+            return (
+                f"Local model returned identity {identity.strip()!r}, "
+                f"expected {self.model!r}"
+            )
+        return None
+
+    def _check_baseline_digest(self) -> None:
+        expected = self.expected_runtime_identity
+        if expected is not None and self.model_digest is not None:
+            if expected.get("model_digest") != self.model_digest:
+                raise RuntimeDriftError(
+                    "target model digest drifted from the preflight baseline; "
+                    "refusing to continue"
+                )
+            if expected.get("model_digest_source") != self.model_digest_source:
+                raise RuntimeDriftError(
+                    "target model digest source drifted from the preflight "
+                    "baseline; refusing to continue"
+                )
+
+    def preflight_runtime(self, task_path) -> dict:
+        self._reset_probe()
+        self._probe_model_digest()
+        super().preflight_runtime(task_path)
+        return self.runtime_identity()
+
     def run(self, request):
-        if self.model_digest is None:
-            try:
-                self._probe_model_digest()
-            except ProviderError:
-                raise
+        self._reset_probe()
+        self._probe_model_digest()
+        self._check_baseline_digest()
         return super().run(request)
 
     def runtime_identity(self) -> dict:

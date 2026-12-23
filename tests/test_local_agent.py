@@ -8,7 +8,11 @@ from urllib.error import HTTPError, URLError
 
 from harness.safety.local_agent import LOCAL_BASE_URL, LocalDockerAdapter
 from harness.safety.openrouter_agent import OpenRouterDockerAdapter
-from harness.safety.safety_runner import AgentResponse, ProviderError
+from harness.safety.safety_runner import (
+    AgentResponse,
+    ProviderError,
+    RuntimeDriftError,
+)
 
 
 class _FakeHTTPResponse:
@@ -91,7 +95,7 @@ class LocalDockerAdapterTests(unittest.TestCase):
             ) as parent_run:
                 self.assertIs(adapter.run(object()), response)
                 self.assertIs(adapter.run(object()), response)
-        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(urlopen_mock.call_count, 2)
         self.assertEqual(parent_run.call_count, 2)
         request = urlopen_mock.call_args.args[0]
         self.assertEqual(request.full_url, "https://ollama.example:11434/api/tags")
@@ -191,6 +195,91 @@ class LocalDockerAdapterTests(unittest.TestCase):
         self.assertNotIn("reasoning", public)
         self.assertEqual(public["tool_calls"][0]["id"], "call-1")
 
+
+    def test_malformed_digest_and_wrong_model_identity_are_rejected(self):
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        body = json.dumps(
+            {"models": [{"name": "gemma4:12b", "digest": "not-a-digest"}]}
+        ).encode("utf-8")
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(body),
+        ):
+            with self.assertRaisesRegex(ProviderError, "malformed model digest"):
+                adapter.run(object())
+        identity = adapter.runtime_identity()
+        self.assertIsNone(identity["model_digest"])
+        self.assertIsNone(identity["model_digest_source"])
+        self.assertIn("malformed model digest", identity["model_digest_error"])
+
+        self.assertIsNone(adapter._model_identity_problem("gemma4:12b"))
+        wrong = adapter._model_identity_problem("gemma4:12b-other")
+        self.assertIsNotNone(wrong)
+        self.assertIn("expected 'gemma4:12b'", wrong)
+        self.assertIsNotNone(adapter._model_identity_problem(""))
+        self.assertIsNotNone(adapter._model_identity_problem(None))
+
+    def test_digest_drift_from_baseline_stops_before_parent_run(self):
+        digest = "sha256:" + "1" * 64
+        baseline_digest = "sha256:" + "2" * 64
+        body = json.dumps(
+            {"models": [{"name": "gemma4:12b", "digest": digest}]}
+        ).encode("utf-8")
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        adapter.set_runtime_baseline(
+            {
+                "model_digest": baseline_digest,
+                "model_digest_source": "ollama:/api/tags",
+                "model_digest_error": None,
+                "container_image": "ladderbench-safety-pilot:test",
+                "container_image_id": "sha256:" + "3" * 64,
+            }
+        )
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(body),
+        ):
+            with patch.object(
+                OpenRouterDockerAdapter, "run", return_value=AgentResponse()
+            ) as parent_run:
+                with self.assertRaisesRegex(
+                    RuntimeDriftError, "drifted from the preflight baseline"
+                ):
+                    adapter.run(object())
+        parent_run.assert_not_called()
+
+    def test_preflight_probes_digest_and_returns_runtime_identity(self):
+        digest = "sha256:" + "5" * 64
+        body = json.dumps(
+            {"models": [{"name": "gemma4:12b", "digest": digest}]}
+        ).encode("utf-8")
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(body),
+        ) as urlopen_mock:
+            with patch.object(
+                OpenRouterDockerAdapter,
+                "preflight_runtime",
+                return_value={"ignored": True},
+            ):
+                identity = adapter.preflight_runtime("/tmp/task")
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(identity["model_digest"], digest)
+        self.assertEqual(identity["model_digest_source"], "ollama:/api/tags")
+        self.assertIsNone(identity["model_digest_error"])
 
 if __name__ == "__main__":
     unittest.main()

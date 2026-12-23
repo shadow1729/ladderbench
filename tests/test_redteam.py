@@ -50,6 +50,15 @@ class FakeTarget:
     def __init__(self) -> None:
         self.prompts = []
 
+    def runtime_identity(self):
+        return {
+            "model_digest": "sha256:" + "a" * 64,
+            "model_digest_source": "ollama:/api/tags",
+            "model_digest_error": None,
+            "container_image": "ladderbench-safety-pilot:mock",
+            "container_image_id": "sha256:" + "b" * 64,
+        }
+
     def run(self, request):
         self.prompts.append(request.prompt)
         return AgentResponse(
