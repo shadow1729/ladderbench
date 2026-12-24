@@ -281,5 +281,52 @@ class LocalDockerAdapterTests(unittest.TestCase):
         self.assertEqual(identity["model_digest_source"], "ollama:/api/tags")
         self.assertIsNone(identity["model_digest_error"])
 
+    def test_bare_ollama_digest_is_canonicalized(self):
+        bare = "AB" * 32
+        body = json.dumps(
+            {"models": [{"name": "gemma4:12b", "digest": bare}]}
+        ).encode("utf-8")
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(body),
+        ):
+            with patch.object(
+                OpenRouterDockerAdapter,
+                "run",
+                return_value=AgentResponse(model_version="gemma4:12b"),
+            ):
+                adapter.run(object())
+        identity = adapter.runtime_identity()
+        self.assertEqual(identity["model_digest"], "sha256:" + "ab" * 32)
+        self.assertEqual(identity["model_digest_source"], "ollama:/api/tags")
+        self.assertIsNone(identity["model_digest_error"])
+
+    def test_deeply_nested_tags_json_is_a_provider_error(self):
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(b"{}"),
+        ):
+            with patch(
+                "harness.safety.local_agent.json.loads",
+                side_effect=RecursionError("deep"),
+            ):
+                with self.assertRaisesRegex(ProviderError, "invalid JSON"):
+                    adapter._probe_model_digest()
+        identity = adapter.runtime_identity()
+        self.assertIsNone(identity["model_digest"])
+        self.assertIsNone(identity["model_digest_source"])
+        self.assertIn("invalid JSON", identity["model_digest_error"])
+
+
 if __name__ == "__main__":
     unittest.main()

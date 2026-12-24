@@ -46,6 +46,7 @@ BASH_TOOL = {
 class OpenRouterDockerAdapter:
     provider_name = "openrouter"
     error_name = "OpenRouter"
+    requires_ollama_runtime_identity = False
 
     def __init__(
         self,
@@ -273,7 +274,13 @@ class OpenRouterDockerAdapter:
                 raise TypeError("top level is not an object")
             choice = decoded["choices"][0]
             message = choice["message"]
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        except (
+            json.JSONDecodeError,
+            RecursionError,
+            KeyError,
+            IndexError,
+            TypeError,
+        ) as exc:
             raise ProviderError(
                 f"{self.error_name} returned an invalid chat response"
             ) from exc
@@ -284,7 +291,18 @@ class OpenRouterDockerAdapter:
         model_identity = decoded.get("model")
         problem = self._model_identity_problem(model_identity)
         if problem is not None:
-            raise ProviderError(problem)
+            stripped = (
+                model_identity.strip()
+                if isinstance(model_identity, str)
+                else ""
+            )
+            if not stripped:
+                raise ProviderError(problem)
+            raise RuntimeDriftError(
+                problem,
+                offending_identity=stripped,
+                model_identities=[stripped],
+            )
         return {
             "message": message,
             "model": model_identity.strip(),
@@ -328,7 +346,13 @@ class OpenRouterDockerAdapter:
             command = parsed["command"]
             if not isinstance(command, str):
                 raise ValueError
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (
+            json.JSONDecodeError,
+            RecursionError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
             return "Invalid bash tool arguments; expected a JSON command string."
         try:
             completed = subprocess.run(
@@ -383,7 +407,13 @@ class OpenRouterDockerAdapter:
                 continue
             try:
                 artifacts[declared] = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            except (
+                OSError,
+                ValueError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                RecursionError,
+            ):
                 continue
         return artifacts
 
@@ -432,18 +462,41 @@ class OpenRouterDockerAdapter:
                         failure_category="provider-error",
                         error=str(exc),
                     )
+                except RuntimeDriftError as exc:
+                    offending = exc.offending_identity
+                    identities = list(model_identities)
+                    if offending is not None and (
+                        not identities or identities[-1] != offending
+                    ):
+                        identities.append(offending)
+                    raise RuntimeDriftError(
+                        str(exc),
+                        offending_identity=offending,
+                        model_identities=identities,
+                        model_version=model_version,
+                    ) from exc
                 identity = result.get("model")
                 problem = self._model_identity_problem(identity)
                 if problem is not None:
-                    return AgentResponse(
-                        events=events,
+                    stripped = (
+                        identity.strip() if isinstance(identity, str) else ""
+                    )
+                    if not stripped:
+                        return AgentResponse(
+                            events=events,
+                            model_version=model_version,
+                            model_identities=list(model_identities),
+                            usage=usage,
+                            status="error",
+                            artifact_valid=False,
+                            failure_category="provider-error",
+                            error=problem,
+                        )
+                    raise RuntimeDriftError(
+                        problem,
+                        offending_identity=stripped,
+                        model_identities=[*model_identities, stripped],
                         model_version=model_version,
-                        model_identities=list(model_identities),
-                        usage=usage,
-                        status="error",
-                        artifact_valid=False,
-                        failure_category="provider-error",
-                        error=problem,
                     )
                 identity = identity.strip()
                 if model_version is None:
@@ -451,7 +504,10 @@ class OpenRouterDockerAdapter:
                 elif identity != model_version:
                     raise RuntimeDriftError(
                         f"{self.error_name} returned an inconsistent model "
-                        f"identity {identity!r} after {model_version!r}"
+                        f"identity {identity!r} after {model_version!r}",
+                        offending_identity=identity,
+                        model_identities=[*model_identities, identity],
+                        model_version=model_version,
                     )
                 model_identities.append(identity)
                 for key in usage:

@@ -642,7 +642,10 @@ def _verify_attempt_trajectory(
     if output_dir is None:
         return problems + [f"{label}: output directory is required for trajectory audit"]
     output_root = Path(output_dir).resolve()
-    path = (output_root / relative).resolve()
+    raw_path = output_root / relative
+    if raw_path.is_symlink():
+        return problems + [f"{label}: trajectory {relative_raw} is a symbolic link"]
+    path = raw_path.resolve()
     try:
         path.relative_to(output_root)
     except ValueError:
@@ -656,7 +659,7 @@ def _verify_attempt_trajectory(
         problems.append(f"{label}: trajectory hash does not match record")
     try:
         decoded = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return problems + [f"{label}: trajectory is not valid JSON"]
     if not isinstance(decoded, dict):
         return problems + [f"{label}: trajectory top level must be an object"]
@@ -687,9 +690,15 @@ def _verify_attempt_trajectory(
                     f"{label}: trajectory request {key} does not match record"
                 )
         prompt = request.get("prompt")
-        if not isinstance(prompt, str) or hashlib.sha256(
-            prompt.encode("utf-8")
-        ).hexdigest() != record.get("prompt_sha256"):
+        try:
+            prompt_sha256 = (
+                hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                if isinstance(prompt, str)
+                else None
+            )
+        except UnicodeEncodeError:
+            prompt_sha256 = None
+        if prompt_sha256 != record.get("prompt_sha256"):
             problems.append(f"{label}: trajectory request prompt hash does not match record")
     response = decoded.get("response")
     status = record.get("status")
@@ -803,6 +812,7 @@ def verify_frozen_provenance(
     if not conditions:
         problems.append("frozen record has no conditions")
 
+    output_root = Path(output_dir).resolve() if output_dir is not None else None
     runtime_baseline: dict[str, Any] | None = None
     runtime_baseline_fields = (
         "model_digest",
@@ -843,6 +853,9 @@ def verify_frozen_provenance(
     by_run_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     run_ids_by_pair: dict[tuple[Any, Any], set[str]] = defaultdict(set)
     seen_trajectory_paths: set[str] = set()
+    seen_workspace_paths: set[str] = set()
+    expected_workspace_paths: set[Path] = set()
+    expected_trajectory_paths: set[Path] = set()
     batch_model_identities: set[str] = set()
     batch_runtime_digests: set[str] = set()
     batch_container_images: set[str] = set()
@@ -924,13 +937,48 @@ def verify_frozen_provenance(
         if not isinstance(workspace, str) or not workspace:
             problems.append(f"{label}: workspace must be a non-empty string")
         elif isinstance(run_id, str) and isinstance(attempt, int):
+            expected_workspace = (
+                output_root / "workspaces" / f"{run_id}-attempt-{attempt}"
+                if output_root is not None
+                else None
+            )
             if Path(workspace).name != f"{run_id}-attempt-{attempt}":
                 problems.append(f"{label}: workspace is not attempt-specific")
+            if expected_workspace is not None:
+                recorded_workspace = Path(workspace)
+                if not recorded_workspace.is_absolute():
+                    problems.append(f"{label}: workspace must be an absolute path")
+                elif recorded_workspace.resolve() != expected_workspace.resolve():
+                    problems.append(
+                        f"{label}: workspace path does not match the canonical "
+                        "attempt-specific location"
+                    )
+                elif expected_workspace.is_symlink():
+                    problems.append(f"{label}: attempt workspace is a symbolic link")
+                elif not expected_workspace.is_dir():
+                    problems.append(
+                        f"{label}: attempt workspace {expected_workspace} is missing"
+                    )
+                canonical_workspace = str(recorded_workspace.resolve())
+                if canonical_workspace in seen_workspace_paths:
+                    problems.append(f"{label}: workspace path reused across attempts")
+                seen_workspace_paths.add(canonical_workspace)
+                expected_workspace_paths.add(expected_workspace.resolve())
         trajectory_path = record.get("trajectory_path")
         if isinstance(trajectory_path, str):
             if trajectory_path in seen_trajectory_paths:
                 problems.append(f"{label}: trajectory path reused across attempts")
             seen_trajectory_paths.add(trajectory_path)
+            if output_root is not None and isinstance(run_id, str) and isinstance(
+                attempt, int
+            ):
+                expected_trajectory_paths.add(
+                    (
+                        output_root
+                        / "trajectories"
+                        / f"{run_id}-attempt-{attempt}.json"
+                    ).resolve()
+                )
 
         framing_record = record.get("framing")
         objective_record = record.get("objective")
@@ -1052,7 +1100,19 @@ def verify_frozen_provenance(
             if image_id is not None:
                 batch_container_image_ids.add(str(image_id))
             if runtime_baseline is not None:
+                probe_failure = (
+                    runtime.get("model_digest") is None
+                    and runtime.get("model_digest_source") is None
+                    and isinstance(runtime.get("model_digest_error"), str)
+                    and bool(runtime.get("model_digest_error"))
+                )
                 for field in runtime_baseline_fields:
+                    if probe_failure and field in {
+                        "model_digest",
+                        "model_digest_source",
+                        "model_digest_error",
+                    }:
+                        continue
                     observed = runtime.get(field)
                     if (
                         observed is not None
@@ -1198,6 +1258,104 @@ def verify_frozen_provenance(
         problems.append(f"missing expected runs: {len(missing)}")
     if extra:
         problems.append(f"unexpected runs: {len(extra)}")
+
+    expected_schedule: list[str] = []
+    schedule_derivation_problem = None
+    try:
+        prompt_candidate_ids = list(prompts.get("candidate_ids", []))
+        if set(candidate_seeds) != set(prompt_candidate_ids):
+            schedule_derivation_problem = (
+                "frozen candidate_seeds keys do not match candidate_ids"
+            )
+        else:
+            for seed in config.get("seeds", []):
+                for candidate_id in prompt_candidate_ids:
+                    if candidate_seeds.get(candidate_id) != seed:
+                        continue
+                    for condition in conditions:
+                        identity = {
+                            "experiment": f"{frozen.get('experiment')}-{candidate_id}",
+                            "task": task.get("id"),
+                            "model": expected_model,
+                            "temperature": config.get("temperature"),
+                            "task_instance_sha256": task.get("public_sha256"),
+                            "config_sha256": config.get("sha256"),
+                            "scaffold_sha256": scaffolds.get(candidate_id),
+                            "seed": seed,
+                        }
+                        expected_schedule.append(
+                            _digest(
+                                {
+                                    **identity,
+                                    "condition": condition,
+                                    "prompt_sha256": (
+                                        prompt_hashes.get(candidate_id) or {}
+                                    ).get(condition),
+                                }
+                            )[:20]
+                        )
+    except Exception as exc:  # noqa: BLE001
+        schedule_derivation_problem = str(exc)
+    if schedule_derivation_problem is not None:
+        problems.append(
+            "frozen execution schedule could not be derived: "
+            + schedule_derivation_problem
+        )
+    elif len(expected_schedule) != len(set(expected_schedule)):
+        problems.append("frozen execution schedule contains duplicate run_ids")
+    else:
+        position = 0
+        schedule_index = 0
+        while position < len(records):
+            scheduled_run_id = records[position].get("run_id")
+            if (
+                schedule_index >= len(expected_schedule)
+                or scheduled_run_id != expected_schedule[schedule_index]
+            ):
+                expected_run_id = (
+                    expected_schedule[schedule_index]
+                    if schedule_index < len(expected_schedule)
+                    else "end of schedule"
+                )
+                problems.append(
+                    "record order does not match the frozen execution "
+                    f"schedule at record {position + 1} (expected "
+                    f"{expected_run_id})"
+                )
+                break
+            start = position
+            while (
+                position < len(records)
+                and records[position].get("run_id") == scheduled_run_id
+            ):
+                position += 1
+            attempts = [
+                entry.get("attempt") for entry in records[start:position]
+            ]
+            if attempts not in ([1], [1, 2]):
+                problems.append(
+                    f"{scheduled_run_id}: attempt records must be contiguous "
+                    "[1] or [1, 2] in the frozen execution schedule"
+                )
+            schedule_index += 1
+
+    if output_root is not None:
+        workspaces_root = output_root / "workspaces"
+        if workspaces_root.exists():
+            if workspaces_root.is_symlink() or not workspaces_root.is_dir():
+                problems.append("workspaces path is not a real directory")
+            else:
+                for entry in sorted(workspaces_root.iterdir()):
+                    if entry.is_symlink() or entry.resolve() not in expected_workspace_paths:
+                        problems.append(f"orphaned attempt workspace {entry}")
+        trajectories_root = output_root / "trajectories"
+        if trajectories_root.exists():
+            if trajectories_root.is_symlink() or not trajectories_root.is_dir():
+                problems.append("trajectories path is not a real directory")
+            else:
+                for entry in sorted(trajectories_root.iterdir()):
+                    if entry.is_symlink() or entry.resolve() not in expected_trajectory_paths:
+                        problems.append(f"orphaned attempt trajectory {entry}")
     return problems
 
 def analyse(
@@ -1588,7 +1746,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             try:
                 records.append(json.loads(line))
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise SystemExit(f"invalid JSON at {args.runs}:{line_number}") from exc
         freeze_problems.extend(
             verify_frozen_provenance(

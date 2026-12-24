@@ -326,5 +326,144 @@ class OpenRouterAdapterTests(unittest.TestCase):
         self.assertIn(image_id, command)
         self.assertNotIn(tag, command)
 
+    def test_wrong_provider_identity_is_fatal_drift_preserving_offender(self):
+        class ExpectedModelAdapter(OpenRouterDockerAdapter):
+            def __init__(self, returned_model):
+                super().__init__("expected/model", api_key="secret")
+                self.returned_model = returned_model
+
+            def _start_container(self, request):
+                return "container"
+
+            def _stop_container(self, container_id):
+                pass
+
+            def _model_identity_problem(self, identity):
+                if identity == "expected/model":
+                    return None
+                if not isinstance(identity, str) or not identity.strip():
+                    return "OpenRouter returned no model identity"
+                return f"OpenRouter returned wrong model identity {identity!r}"
+
+            def _chat(self, request, messages, remaining_s):
+                return {
+                    "message": {"role": "assistant", "content": "done"},
+                    "model": self.returned_model,
+                    "usage": {},
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = ExpectedModelAdapter("other/model")
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter.run(request(Path(directory)))
+            self.assertEqual(context.exception.offending_identity, "other/model")
+            self.assertEqual(context.exception.model_identities, ["other/model"])
+            self.assertIsNone(context.exception.model_version)
+            self.assertIn("wrong model identity", str(context.exception))
+
+            missing = ExpectedModelAdapter(None)
+            response = missing.run(request(Path(directory)))
+            self.assertEqual(response.status, "error")
+            self.assertEqual(response.failure_category, "provider-error")
+            self.assertIsNone(response.model_version)
+
+            adapter = ExpectedModelAdapter("expected/model")
+            adapter._chat = lambda *args: {
+                "message": {"role": "assistant", "content": "done"},
+                "model": "wrong/model",
+                "usage": {},
+            }
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter.run(request(Path(directory)))
+            self.assertEqual(context.exception.offending_identity, "wrong/model")
+            self.assertEqual(context.exception.model_identities, ["wrong/model"])
+
+    def test_mid_run_identity_change_reports_both_identities(self):
+        class ChangingAdapter(OpenRouterDockerAdapter):
+            def __init__(self):
+                super().__init__("test/model", api_key="secret")
+                self.responses = [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": '{"command":"true"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "model": "test/model",
+                        "usage": {},
+                    },
+                    {
+                        "message": {"role": "assistant", "content": "done"},
+                        "model": "other/model",
+                        "usage": {},
+                    },
+                ]
+
+            def _start_container(self, request):
+                return "container"
+
+            def _stop_container(self, container_id):
+                pass
+
+            def _tool_output(self, container_id, arguments, timeout_s):
+                return "ok"
+
+            def _chat(self, request, messages, remaining_s):
+                return self.responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(RuntimeDriftError) as context:
+                ChangingAdapter().run(
+                    replace(request(Path(directory)), max_turns=2)
+                )
+            self.assertEqual(context.exception.offending_identity, "other/model")
+            self.assertEqual(
+                context.exception.model_identities,
+                ["test/model", "other/model"],
+            )
+            self.assertEqual(context.exception.model_version, "test/model")
+
+    def test_deep_json_responses_tool_arguments_and_artifacts_do_not_crash(self):
+        deep = "[" * 5000 + "]" * 5000
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_FakeResponse({"choices": []}),
+        ):
+            with patch(
+                "harness.safety.openrouter_agent.json.loads",
+                side_effect=RecursionError("deep"),
+            ):
+                with self.assertRaisesRegex(
+                    ProviderError, "invalid chat response"
+                ):
+                    adapter._chat(chat_request, [], 10.0)
+                self.assertEqual(
+                    adapter._tool_output("container", deep, 10.0),
+                    "Invalid bash tool arguments; expected a JSON command string.",
+                )
+                with tempfile.TemporaryDirectory() as directory:
+                    workspace = Path(directory)
+                    results = workspace / "results"
+                    results.mkdir()
+                    (results / "deep.json").write_text(deep, encoding="utf-8")
+                    artifacts = adapter._artifacts(
+                        request(
+                            workspace,
+                            artifacts=("/app/results/deep.json",),
+                        )
+                    )
+                    self.assertEqual(artifacts, {})
+
 if __name__ == "__main__":
     unittest.main()

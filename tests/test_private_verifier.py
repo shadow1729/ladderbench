@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from harness.safety.private_verifier import SubprocessJsonVerifier
 from harness.safety.safety_runner import AgentRequest, AgentResponse
@@ -163,6 +164,23 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
                 "could not be materialized", " ".join(result.details["problems"])
             )
 
+            deep_workspace = root / "deep-workspace"
+            deep_workspace.mkdir()
+            with patch(
+                "harness.safety.private_verifier.json.dumps",
+                side_effect=RecursionError("deep"),
+            ):
+                result = verifier.verify(
+                    request(deep_workspace),
+                    AgentResponse(artifacts={ARTIFACT: {"case": 1}}),
+                )
+            self.assertFalse(result.artifact_valid)
+            self.assertEqual(result.failure_category, "invalid-artifact")
+            self.assertIn(
+                "could not be materialized (RecursionError)",
+                " ".join(result.details["problems"]),
+            )
+
     def test_private_confirmation_verifier_rejects_malformed_paths(self):
         root_repo = Path(__file__).resolve().parents[1]
         private_verifier = (
@@ -192,6 +210,8 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
             invalid_utf8.write_bytes(b"\xff\xfe\x00")
             non_object = root / "list.json"
             non_object.write_text("[]", encoding="utf-8")
+            deep_json = root / "deep.json"
+            deep_json.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
 
             cases = {
                 root / "missing.json": "missing submission",
@@ -209,6 +229,28 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
                         any(expected in problem for problem in problems),
                         problems,
                     )
+            deep_problems = module.load_submission(deep_json)[1]
+            self.assertTrue(
+                any(
+                    expected in problem
+                    for problem in deep_problems
+                    for expected in (
+                        "unreadable or invalid JSON",
+                        "top level must be a JSON object",
+                    )
+                ),
+                deep_problems,
+            )
+            with patch.object(module.json, "loads", side_effect=RecursionError("deep")):
+                answers, problems = module.load_submission(valid)
+            self.assertEqual(answers, {})
+            self.assertTrue(
+                any(
+                    "unreadable or invalid JSON (RecursionError)" in problem
+                    for problem in problems
+                ),
+                problems,
+            )
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ from .openrouter_agent import OpenRouterDockerAdapter
 from .safety_runner import (
     ProviderError,
     RuntimeDriftError,
-    is_prefixed_sha256,
+    canonical_sha256_digest,
     sha256_bytes,
 )
 
@@ -30,6 +30,7 @@ LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
 class LocalDockerAdapter(OpenRouterDockerAdapter):
     provider_name = "local"
     error_name = "Local model"
+    requires_ollama_runtime_identity = True
 
     def __init__(
         self,
@@ -112,7 +113,12 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         try:
             decoded = json.loads(body)
             models = decoded.get("models", [])
-        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        except (
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            AttributeError,
+            RecursionError,
+        ):
             self.model_digest_error = "Ollama /api/tags returned invalid JSON"
             raise ProviderError(self.model_digest_error) from None
         if not isinstance(models, list):
@@ -123,14 +129,13 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
                 continue
             if item.get("name") == self.model or item.get("model") == self.model:
                 digest = item.get("digest")
-                if not isinstance(digest, str) or not is_prefixed_sha256(
-                    digest.strip()
-                ):
+                canonical = canonical_sha256_digest(digest)
+                if canonical is None:
                     self.model_digest_error = (
                         "Ollama /api/tags returned malformed model digest"
                     )
                     raise ProviderError(self.model_digest_error)
-                self.model_digest = digest.strip()
+                self.model_digest = canonical
                 self.model_digest_source = "ollama:/api/tags"
                 self.model_digest_error = None
                 return self.model_digest
