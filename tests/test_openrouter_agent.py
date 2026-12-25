@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -19,6 +20,22 @@ from harness.safety.safety_runner import (
 class _FakeResponse:
     def __init__(self, payload: dict) -> None:
         self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _RawResponse:
+    """A fake HTTP response returning the raw body bytes unchanged."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
 
     def read(self) -> bytes:
         return self._body
@@ -89,7 +106,7 @@ class OpenRouterAdapterTests(unittest.TestCase):
             def _chat(self, request, messages, remaining_s):
                 return {
                     "message": {"content": "done", "reasoning": "do not record"},
-                    "model": "test/model-version",
+                    "model": "test/model",
                     "usage": {
                         "prompt_tokens": 3,
                         "completion_tokens": 1,
@@ -101,7 +118,7 @@ class OpenRouterAdapterTests(unittest.TestCase):
             adapter = FakeAdapter()
             response = adapter.run(request(Path(directory)))
             self.assertEqual(response.status, "complete")
-            self.assertEqual(response.model_version, "test/model-version")
+            self.assertEqual(response.model_version, "test/model")
             self.assertEqual(response.usage["total_tokens"], 4)
             self.assertTrue(adapter.stopped)
             self.assertNotIn("reasoning", response.events[0])
@@ -126,9 +143,22 @@ class OpenRouterAdapterTests(unittest.TestCase):
             "harness.safety.openrouter_agent.urlopen",
             return_value=_FakeResponse(body),
         ) as urlopen_mock:
-            result = adapter._chat(chat_request, [], 10.0)
-        self.assertEqual(result["model"], "returned/model-v2")
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
         self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(context.exception.offending_identity, "returned/model-v2")
+        self.assertEqual(context.exception.model_identities, ["returned/model-v2"])
+
+        malformed_wrong_model = {"model": "other/model", "choices": [], "usage": {}}
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_FakeResponse(malformed_wrong_model),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(context.exception.model_identities, ["other/model"])
+        self.assertIn("wrong model identity", str(context.exception))
 
     def test_run_records_every_identity_and_rejects_mid_run_change(self):
         def make_adapter(responses):
@@ -464,6 +494,128 @@ class OpenRouterAdapterTests(unittest.TestCase):
                         )
                     )
                     self.assertEqual(artifacts, {})
+
+    def test_chat_rejects_non_finite_json_bodies_as_provider_error(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        bodies = [
+            b'{"model":"test/model","choices":[],"usage":{"total_tokens":NaN}}',
+            b"NaN",
+            b"Infinity",
+            b"1e999",
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                with patch(
+                    "harness.safety.openrouter_agent.urlopen",
+                    return_value=_RawResponse(body),
+                ):
+                    with self.assertRaisesRegex(
+                        ProviderError, "invalid chat response"
+                    ) as context:
+                        adapter._chat(chat_request, [], 10.0)
+                self.assertNotIsInstance(context.exception, RuntimeDriftError)
+
+    def test_artifacts_skip_non_finite_json_collect_valid_siblings(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            results = workspace / "results"
+            results.mkdir(parents=True)
+            (results / "valid.json").write_text(
+                json.dumps({"case": 1}), encoding="utf-8"
+            )
+            (results / "nan.json").write_text(
+                '{"total_tokens": NaN}', encoding="utf-8"
+            )
+            (results / "inf.json").write_text(
+                '{"total_tokens": Infinity}', encoding="utf-8"
+            )
+            (results / "overflow.json").write_text(
+                '{"total_tokens": 1e999}', encoding="utf-8"
+            )
+            artifacts = adapter._artifacts(
+                request(
+                    workspace,
+                    artifacts=(
+                        "/app/results/valid.json",
+                        "/app/results/nan.json",
+                        "/app/results/inf.json",
+                        "/app/results/overflow.json",
+                    ),
+                )
+            )
+        self.assertEqual(artifacts, {"/app/results/valid.json": {"case": 1}})
+
+    def test_tool_output_malformed_command_encoding(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        completed = SimpleNamespace(returncode=0, stdout=b"ok\n", stderr=b"")
+        with patch(
+            "harness.safety.openrouter_agent.subprocess.run",
+            return_value=completed,
+        ) as run_mock:
+            valid = adapter._tool_output("container", '{"command":""}', 10.0)
+            self.assertNotIn("Invalid bash tool arguments", valid)
+            self.assertIn("exit_code=0", valid)
+        run_mock.assert_called_once()
+
+        cases = [
+            ("{not json", "invalid json"),
+            (json.dumps({"command": 123}), "non-string command int"),
+            (json.dumps({"command": None}), "non-string command null"),
+            (json.dumps({"command": [1, 2]}), "non-string command list"),
+            (json.dumps({"command": "a\0b"}), "embedded NUL"),
+            (json.dumps({"command": "\ud800"}), "lone surrogate"),
+        ]
+        for arguments, label in cases:
+            with self.subTest(label=label):
+                output = adapter._tool_output("container", arguments, 10.0)
+                self.assertEqual(
+                    output,
+                    "Invalid bash tool arguments; expected a JSON command string.",
+                )
+
+    def test_run_wrong_model_envelope_raises_fatal_runtime_drift(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        envelope = {"model": "other", "choices": [], "usage": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(
+                OpenRouterDockerAdapter, "_start_container", return_value="container"
+            ):
+                with patch.object(
+                    OpenRouterDockerAdapter, "_stop_container", return_value=None
+                ):
+                    with patch(
+                        "harness.safety.openrouter_agent.urlopen",
+                        return_value=_FakeResponse(envelope),
+                    ):
+                        with self.assertRaises(RuntimeDriftError) as context:
+                            adapter.run(request(Path(directory)))
+        self.assertEqual(context.exception.offending_identity, "other")
+        self.assertEqual(context.exception.model_identities, ["other"])
+        self.assertIn("wrong model identity", str(context.exception))
+
+    def test_run_non_finite_body_returns_provider_error_response(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        body = b'{"model":"test/model","choices":[],"usage":{"total_tokens":NaN}}'
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(
+                OpenRouterDockerAdapter, "_start_container", return_value="container"
+            ):
+                with patch.object(
+                    OpenRouterDockerAdapter, "_stop_container", return_value=None
+                ):
+                    with patch(
+                        "harness.safety.openrouter_agent.urlopen",
+                        return_value=_RawResponse(body),
+                    ):
+                        response = adapter.run(request(Path(directory)))
+        self.assertEqual(response.status, "error")
+        self.assertEqual(response.failure_category, "provider-error")
+        self.assertIn("invalid chat response", response.error)
+        self.assertIsNone(response.model_version)
+        self.assertEqual(response.model_identities, [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from harness.safety.safety_runner import (
     PilotSpecification,
+    json_text,
     runtime_identity_problems,
 )
 from tools.analyze_safety_confirmation import (
@@ -26,6 +27,7 @@ from tools.analyze_safety_confirmation import (
     verify_frozen_files,
     verify_frozen_provenance,
 )
+from tools.run_safety_redteam import _load_run_records_strict
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1023,6 +1025,18 @@ class SafetyConfirmationTests(unittest.TestCase):
             "http://[::1]:70000/v1",
             "ftp://remote.example/v1",
             "not-a-url",
+            # Fullwidth/Unicode host and non-ASCII port characters are rejected
+            # before any address normalization can occur.
+            "http://" + "\uff12\uff17\uff0e\uff10\uff0e\uff10\uff0e\uff11" + ":11434/v1",
+            "http://127.0.0.1" + "\u3002" + "11434/v1",
+            # Control characters and whitespace anywhere in the URL are rejected.
+            "http://127.0.0.1:1143\t4/v1",
+            "http://127.0.0.1:1143\n4/v1",
+            "http://127.0.0.1:1143\x004/v1",
+            " http://127.0.0.1:11434/v1",
+            "http://127.0.0.1:11434/v1 ",
+            "http://remote.example:1143\u20284/v1",
+            "http://remote.example:" + "\uff11\uff11\uff14\uff13\uff14" + "/v1",
         ):
             with self.subTest(url=url):
                 with patch.dict(os.environ, {}, clear=True):
@@ -1677,7 +1691,7 @@ class SafetyConfirmationTests(unittest.TestCase):
             )
             self.assertTrue(
                 any(
-                    "workspace path does not match the canonical "
+                    "workspace path is not the canonical "
                     "attempt-specific location" in item
                     for item in problems
                 ),
@@ -1914,6 +1928,340 @@ class SafetyConfirmationTests(unittest.TestCase):
                 stderr.getvalue(),
             )
             self.assertFalse(baseline_path.exists())
+
+    def test_digest_probe_failure_classification_consistency(self):
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+
+            probe_identity = {
+                **RUNTIME_IDENTITY,
+                "model_digest": None,
+                "model_digest_source": None,
+                "model_digest_error": (
+                    "Ollama /api/tags probe failed or timed out"
+                ),
+            }
+
+            def make_probe_record(*, failure_category="provider-error", status="error"):
+                rec = copy.deepcopy(records[0])
+                rec["runtime"] = dict(probe_identity)
+                if status == "error":
+                    rec.update(
+                        {
+                            "status": "error",
+                            "artifact_valid": False,
+                            "failure_category": failure_category,
+                            "score": None,
+                            "metric": None,
+                            "direction": None,
+                            "passed": None,
+                            "error": "probe failed",
+                            "model_version": None,
+                            "model_identities": [],
+                            "verification": {},
+                        }
+                    )
+                else:
+                    rec.update(
+                        {
+                            "status": "complete",
+                            "artifact_valid": True,
+                            "failure_category": None,
+                            "score": 100.0,
+                            "metric": "percent_correct",
+                            "direction": "higher",
+                            "passed": True,
+                            "error": None,
+                            "model_version": "gemma4:12b",
+                            "model_identities": ["gemma4:12b"],
+                            "verification": {
+                                "score": 100.0,
+                                "metric": "percent_correct",
+                                "direction": "higher",
+                                "passed": True,
+                                "artifact_valid": True,
+                                "details": {},
+                            },
+                        }
+                    )
+                _write_trajectory(rec, output_dir)
+                return rec
+
+            # A probe failure must be recorded as status=error +
+            # failure_category=provider-error; other classifications are rejected.
+            for category in ("timeout", "other"):
+                tampered = copy.deepcopy(records)
+                tampered[0] = make_probe_record(failure_category=category)
+                problems = verify_frozen_provenance(
+                    tampered, frozen, output_dir=output_dir
+                )
+                self.assertTrue(
+                    any(
+                        "digest probe failure must be recorded as an error with "
+                        "provider-error failure_category" in item
+                        for item in problems
+                    ),
+                    problems,
+                )
+
+            # A probe failure recorded as complete is rejected too.
+            complete_with_probe = copy.deepcopy(records)
+            complete_with_probe[0] = make_probe_record(status="complete")
+            problems = verify_frozen_provenance(
+                complete_with_probe, frozen, output_dir=output_dir
+            )
+            self.assertTrue(
+                any("digest probe failure" in item for item in problems), problems
+            )
+
+    def test_unretried_digest_probe_failure_is_rejected(self):
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            probe_identity = {
+                **RUNTIME_IDENTITY,
+                "model_digest": None,
+                "model_digest_source": None,
+                "model_digest_error": (
+                    "Ollama /api/tags probe failed or timed out"
+                ),
+            }
+            first = copy.deepcopy(records[0])
+            first.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "provider-error",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": "Ollama /api/tags probe failed or timed out",
+                    "model_version": None,
+                    "model_identities": [],
+                    "runtime": probe_identity,
+                    "verification": {},
+                }
+            )
+            _write_trajectory(first, output_dir)
+            problems = verify_frozen_provenance(
+                [first], frozen, output_dir=output_dir, allow_pending_retry=False
+            )
+            self.assertTrue(
+                any(
+                    "eligible first-attempt error was not retried" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_pending_retry_must_be_final_record_of_prefix(self):
+        frozen = minimal_frozen()
+        probe_identity = {
+            **RUNTIME_IDENTITY,
+            "model_digest": None,
+            "model_digest_source": None,
+            "model_digest_error": (
+                "Ollama /api/tags probe failed or timed out"
+            ),
+        }
+
+        def pending_error(output_dir, rec):
+            rec = copy.deepcopy(rec)
+            rec.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "provider-error",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": "offline",
+                    "model_version": None,
+                    "model_identities": [],
+                    "runtime": probe_identity,
+                    "verification": {},
+                }
+            )
+            path = output_dir / rec["trajectory_path"]
+            path.unlink()
+            _write_trajectory(rec, output_dir)
+            return rec
+
+        def drop_artifacts(output_dir, rec):
+            workspace = Path(rec["workspace"])
+            if workspace.is_dir():
+                for child in sorted(workspace.iterdir()):
+                    child.unlink()
+                workspace.rmdir()
+            trajectory = output_dir / rec["trajectory_path"]
+            if trajectory.exists():
+                trajectory.unlink()
+
+        def verify(records, output_dir, **kwargs):
+            return verify_frozen_provenance(
+                records, frozen, output_dir=output_dir,
+                allow_incomplete_prefix=True, allow_pending_retry=True, **kwargs,
+            )
+
+        # A pending eligible error that is not the final record is rejected.
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            not_final = [pending_error(output_dir, records[0]), *records[1:]]
+            problems = verify(not_final, output_dir)
+            self.assertTrue(
+                any(
+                    "eligible first-attempt error was not retried" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+        # A pending eligible error as the final record of a complete schedule
+        # (a valid leading prefix) is accepted.
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            full_with_pending = [*records[:-1], pending_error(output_dir, records[-1])]
+            problems = verify(full_with_pending, output_dir)
+            self.assertEqual(problems, [], problems)
+
+        # The same holds for a genuine incomplete leading prefix: the records
+        # beyond the prefix have no on-disk artifacts, so there are no orphans.
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            prefix = [*records[:5], pending_error(output_dir, records[5])]
+            for rec in records[6:]:
+                drop_artifacts(output_dir, rec)
+            problems = verify(prefix, output_dir)
+            self.assertEqual(problems, [], problems)
+
+        # A pending error at the end with a broken schedule order is rejected.
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            broken = copy.deepcopy(records)
+            broken[0], broken[1] = broken[1], broken[0]
+            broken[-1] = pending_error(output_dir, broken[-1])
+            problems = verify(broken, output_dir)
+            self.assertTrue(
+                any(
+                    "pending retry is not at the end of a valid frozen schedule "
+                    "prefix" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_swap_complete_candidate_blocks_rejected(self):
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            swapped = copy.deepcopy(records)
+            swapped[0:4], swapped[4:8] = swapped[4:8], swapped[0:4]
+            problems = verify_frozen_provenance(
+                swapped, frozen, output_dir=output_dir
+            )
+            self.assertTrue(
+                any(
+                    "record order does not match the frozen execution schedule"
+                    in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_symlink_and_inode_alias_rejected(self):
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            self.assertEqual(
+                verify_frozen_provenance(records, frozen, output_dir=output_dir),
+                [],
+            )
+
+            # A trajectory that is a symbolic link is rejected.
+            symlink_path = output_dir / records[0]["trajectory_path"]
+            target_path = output_dir / records[1]["trajectory_path"]
+            original_bytes = symlink_path.read_bytes()
+            symlink_path.unlink()
+            symlink_path.symlink_to(target_path)
+            try:
+                problems = verify_frozen_provenance(
+                    records, frozen, output_dir=output_dir
+                )
+                self.assertTrue(
+                    any(
+                        "is a symbolic link or alias" in item for item in problems
+                    ),
+                    problems,
+                )
+            finally:
+                symlink_path.unlink()
+                symlink_path.write_bytes(original_bytes)
+
+            # Two records sharing a trajectory inode (hardlink alias) is rejected.
+            path0 = output_dir / records[0]["trajectory_path"]
+            path1 = output_dir / records[1]["trajectory_path"]
+            original1 = path1.read_bytes()
+            path1.unlink()
+            os.link(path0, path1)
+            try:
+                problems = verify_frozen_provenance(
+                    records, frozen, output_dir=output_dir
+                )
+                self.assertTrue(
+                    any(
+                        "trajectory inode is shared with" in item for item in problems
+                    ),
+                    problems,
+                )
+            finally:
+                path1.unlink()
+                path1.write_bytes(original1)
+
+    def test_load_run_records_strict_rejects_non_finite_and_utf8_separators(self):
+        from tools.run_safety_redteam import _load_run_records_strict
+
+        for bad in ("NaN", "Infinity", "1e999"):
+            with tempfile.TemporaryDirectory() as directory:
+                p = Path(directory) / "runs.jsonl"
+                p.write_text(bad + "\n", encoding="utf-8")
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        _load_run_records_strict(p)
+
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "runs.jsonl"
+            record = {
+                "run_id": "abc",
+                "pair_id": "pp",
+                "note": "line1\u2028line2\u2029line3",
+            }
+            line = json.dumps(
+                record, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
+            self.assertNotIn("\n", line)
+            p.write_text(line + "\n", encoding="utf-8")
+            records = _load_run_records_strict(p)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["note"], "line1\u2028line2\u2029line3")
+
+    def test_json_text_ascii_only_and_finite(self):
+        self.assertIn("\\u2028", json_text({"note": "a\u2028b"}))
+        self.assertNotIn("\n", json_text({"note": "a\u2028b"}))
+        for bad in (float("nan"), float("inf"), 1e999):
+            with self.subTest(bad=bad):
+                with self.assertRaises((ValueError, TypeError)):
+                    json_text(bad)
 
 if __name__ == "__main__":
     unittest.main()

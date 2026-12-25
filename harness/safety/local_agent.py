@@ -9,6 +9,7 @@ on the host talks to the model endpoint.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from .safety_runner import (
     RuntimeDriftError,
     canonical_sha256_digest,
     sha256_bytes,
+    strict_json_loads,
 )
 
 
@@ -107,14 +109,22 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         except HTTPError as exc:
             self.model_digest_error = f"Ollama /api/tags HTTP {exc.code}"
             raise ProviderError(self.model_digest_error) from None
-        except (URLError, TimeoutError, OSError):
+        except (
+            http.client.IncompleteRead,
+            http.client.HTTPException,
+            URLError,
+            TimeoutError,
+            OSError,
+        ):
             self.model_digest_error = "Ollama /api/tags probe failed or timed out"
             raise ProviderError(self.model_digest_error) from None
         try:
-            decoded = json.loads(body)
+            decoded = strict_json_loads(body.decode("utf-8"))
+            if not isinstance(decoded, dict):
+                raise ValueError("tags payload is not an object")
             models = decoded.get("models", [])
         except (
-            json.JSONDecodeError,
+            ValueError,
             UnicodeDecodeError,
             AttributeError,
             RecursionError,

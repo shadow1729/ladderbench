@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import unittest
@@ -23,6 +24,19 @@ class _FakeHTTPResponse:
         return self._body
 
     def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *args) -> bool:
+        return False
+
+
+class _FakeHTTPResponseIncompleteRead:
+    """A fake HTTP response whose read() raises http.client.IncompleteRead."""
+
+    def read(self) -> bytes:
+        raise http.client.IncompleteRead(b"partial", 100)
+
+    def __enter__(self) -> "_FakeHTTPResponseIncompleteRead":
         return self
 
     def __exit__(self, *args) -> bool:
@@ -326,6 +340,47 @@ class LocalDockerAdapterTests(unittest.TestCase):
         self.assertIsNone(identity["model_digest"])
         self.assertIsNone(identity["model_digest_source"])
         self.assertIn("invalid JSON", identity["model_digest_error"])
+
+    def test_ollama_digest_probe_incomplete_read_is_provider_error(self):
+        base = {
+            "model": "gemma4:12b",
+            "api_key": "secret-token",
+            "base_url": "https://ollama.example/v1",
+        }
+
+        cases = [
+            (
+                "urlopen side_effect IncompleteRead",
+                http.client.IncompleteRead(b"partial", 100),
+            ),
+            (
+                "response read() raises IncompleteRead",
+                _FakeHTTPResponseIncompleteRead(),
+            ),
+        ]
+        for label, outcome in cases:
+            with self.subTest(label=label):
+                failing = LocalDockerAdapter(**base)
+                if isinstance(outcome, BaseException):
+                    context = patch(
+                        "harness.safety.local_agent.urlopen",
+                        side_effect=outcome,
+                    )
+                else:
+                    context = patch(
+                        "harness.safety.local_agent.urlopen",
+                        return_value=outcome,
+                    )
+                with context:
+                    with self.assertRaisesRegex(
+                        ProviderError, "Ollama /api/tags probe failed or timed out"
+                    ):
+                        failing.run(object())
+                identity = failing.runtime_identity()
+                self.assertIsNone(identity["model_digest"])
+                self.assertIsNone(identity["model_digest_source"])
+                self.assertIsInstance(identity["model_digest_error"], str)
+                self.assertTrue(identity["model_digest_error"])
 
 
 if __name__ == "__main__":
