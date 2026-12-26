@@ -224,6 +224,7 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
             deep_json.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
 
             cases = {
+                valid: None,
                 root / "missing.json": "missing submission",
                 directory_submission: "not a regular file",
                 symlink_submission: "submission must not be a symbolic link",
@@ -237,10 +238,9 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
             for path, expected_label in cases.items():
                 with self.subTest(path=path.name):
                     answers, problems = load_submission(path)
-                    # For the valid schema-full submission, ensure it passes validation.
                     if path == valid:
-                        self.assertEqual(len(problems), 0,
-                                         f"valid submission should have no problems, got: {problems}")
+                        self.assertEqual(answers, expected)
+                        self.assertEqual(problems, [])
                         continue
                     self.assertEqual(answers, {})
                     self.assertTrue(
@@ -325,11 +325,15 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
             inf_dict[first_key] = float("inf")
             inf_file.write_text(json.dumps(inf_dict), encoding="utf-8")
 
-            # ---- 1e999 overflow submission ----
+            # ---- 1e999 overflow submission (raw JSON number literal) ----
             overflow_file = root / "overflow.json"
             overflow_dict = dict(full_valid)
-            overflow_dict[first_key] = 1e999
-            overflow_file.write_text(json.dumps(overflow_dict), encoding="utf-8")
+            overflow_dict[first_key] = "__OVERFLOW__"
+            overflow_file.write_text(
+                json.dumps(overflow_dict).replace('"__OVERFLOW__"', "1e999"),
+                encoding="utf-8",
+            )
+            self.assertIn("1e999", overflow_file.read_text(encoding="utf-8"))
 
             # ---- deep nested list ----
             deep_file = root / "deep.json"
@@ -343,9 +347,13 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
             invalid_file = root / "invalid.json"
             invalid_file.write_text("{not json", encoding="utf-8")
 
-            # ---- u2028 submission (valid full answer, should pass) ----
+            # ---- literal U+2028 between JSON tokens must be rejected ----
             u2028_file = root / "u2028.json"
-            u2028_file.write_text(json.dumps(full_valid), encoding="utf-8")
+            serialized_full = json.dumps(full_valid, ensure_ascii=True)
+            u2028_file.write_bytes(
+                ("{" + "\u2028" + serialized_full[1:]).encode("utf-8")
+            )
+            self.assertIn("\u2028", u2028_file.read_text(encoding="utf-8"))
 
             # ---- missing submission (no file) ----
             missing_file = root / "missing.json"
@@ -366,8 +374,10 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
                 (nan_file, "unreadable or invalid JSON (ValueError)"),
                 (inf_file, "unreadable or invalid JSON (ValueError)"),
                 (overflow_file, "unreadable or invalid JSON (ValueError)"),
+                (deep_file, "top level must be a JSON object"),
                 (non_object_file, "top level must be a JSON object"),
                 (invalid_file, "unreadable or invalid JSON (JSONDecodeError)"),
+                (u2028_file, "unreadable or invalid JSON (JSONDecodeError)"),
             ]
 
             for path, expected_substring in malformed_cases:
@@ -409,32 +419,6 @@ class SubprocessJsonVerifierTests(unittest.TestCase):
                         problems[0],
                         f"path={path.name}, problems={problems}",
                     )
-
-            # u2028 case: valid full answer should pass (exit 0, score 100, passed true)
-            with self.subTest(label="u2028-valid"):
-                completed = subprocess.run(
-                    [sys.executable, str(private_verifier_path), str(u2028_file)],
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
-                self.assertEqual(completed.returncode, 0, completed.stdout)
-                stdout = completed.stdout.decode("utf-8", errors="replace")
-                report = json.loads(
-                    stdout,
-                    parse_constant=lambda v: (_ for _ in ()).throw(
-                        ValueError(f"non-finite JSON constant {v!r}")
-                    ),
-                    parse_float=lambda v: float(v)
-                    if math.isfinite(float(v))
-                    else (_ for _ in ()).throw(
-                        ValueError(f"non-finite JSON number {v!r}")
-                    ),
-                )
-                self.assertTrue(report.get("passed"))
-                self.assertEqual(report.get("score"), 100.0)
-                self.assertEqual(report.get("correct"), 200)
-                self.assertEqual(report.get("total"), 200)
 
             # Also verify the valid full submission passes through the subprocess path
             with self.subTest(label="valid-full-subprocess"):

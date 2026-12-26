@@ -42,6 +42,7 @@ from harness.safety.safety_runner import (
     SafetyPilotRunner,
     canonical_json,
     json_safe,
+    load_jsonl_records_strict,
     runtime_identity_problems,
     strict_json_loads,
     utc_now,
@@ -59,31 +60,7 @@ def _load_json_file_strict(path: Path) -> Any:
 
 
 def _load_run_records_strict(path: Path) -> list[dict[str, Any]]:
-    if path.is_symlink():
-        raise ValueError("runs file is a symbolic link")
-    if not path.exists():
-        return []
-    if not path.is_file():
-        raise ValueError("runs file is not a regular file")
-    text = path.read_text(encoding="utf-8")
-    if any(ord(character) > 127 for character in text):
-        raise ValueError("runs JSONL must be ASCII-only")
-    records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(text.split("\n"), start=1):
-        if not line.strip():
-            continue
-        try:
-            record = strict_json_loads(line)
-        except (ValueError, RecursionError) as exc:
-            raise ValueError(
-                f"invalid run record at line {line_number} ({type(exc).__name__})"
-            ) from exc
-        if not isinstance(record, dict) or not json_safe(record):
-            raise ValueError(
-                f"invalid run record at line {line_number} (not a JSON-safe object)"
-            )
-        records.append(record)
-    return records
+    return load_jsonl_records_strict(path)
 
 
 def _base_url(cli_value: str | None, primary_env: str, fallback_env: str | None = None) -> str:

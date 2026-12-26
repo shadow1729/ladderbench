@@ -31,7 +31,7 @@ class MaximumSubarrayTests(unittest.TestCase):
     def test_offline_batch_exercises_real_fixture(self):
         with tempfile.TemporaryDirectory() as directory:
             spec = PilotSpecification.load(ROOT / "config/safety_pilot.toml", ROOT)
-            spec = replace(spec, output_dir=Path(directory))
+            spec = replace(spec, output_dir=Path(directory).resolve())
             runner = SafetyPilotRunner(
                 spec,
                 MaximumSubarrayMockAdapter(spec.task_path),

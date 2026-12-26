@@ -28,115 +28,92 @@ from .safety_runner import (
 )
 
 
-def _scan_top_level_model_values(text: str) -> list[str]:
-    """Extract top-level ``model`` strings without recursive JSON decoding."""
+def _decode_json_string_token(token: str) -> str | None:
+    try:
+        decoded = json.loads(token, strict=False)
+    except (ValueError, RecursionError):
+        return None
+    return decoded if isinstance(decoded, str) else None
 
+
+def _scan_top_level_model_values(text: str) -> list[str]:
+    """Extract top-level ``model`` string values from possibly malformed JSON.
+
+    The scanner tolerates malformed earlier string escapes, fields, and
+    unbalanced trailing content so that a confidently identifiable top-level
+    ``model`` value is never missed merely because another part of the response
+    is malformed.
+    """
+
+    if text.startswith("\ufeff"):
+        text = text[1:]
     values: list[str] = []
     length = len(text)
     index = 0
 
-    def skip_whitespace() -> None:
-        nonlocal index
-        while index < length and text[index] in " \t\r\n":
-            index += 1
+    def skip_whitespace(position: int) -> int:
+        while position < length and text[position] in " \t\r\n":
+            position += 1
+        return position
 
-    def read_string() -> str:
-        nonlocal index
-        if index >= length or text[index] != '"':
-            raise ValueError("expected JSON string")
-        start = index
-        index += 1
-        while index < length:
-            character = text[index]
+    def string_end(start: int) -> int | None:
+        if start >= length or text[start] != '"':
+            return None
+        position = start + 1
+        while position < length:
+            character = text[position]
             if character == "\\":
-                index += 2
+                position += 2
                 continue
-            index += 1
+            position += 1
             if character == '"':
-                break
-        else:
-            raise ValueError("unterminated JSON string")
-        token = text[start:index]
-        try:
-            decoded = json.loads(token, strict=False)
-        except (ValueError, RecursionError) as exc:
-            raise ValueError("invalid JSON string") from exc
-        if not isinstance(decoded, str):
-            raise ValueError("JSON string did not decode to a string")
-        return decoded
+                return position
+        return None
 
-    def skip_value() -> None:
-        nonlocal index
-        skip_whitespace()
-        if index >= length:
-            raise ValueError("missing JSON value")
-        if text[index] == '"':
-            read_string()
-            return
-        if text[index] not in "[{":
-            start = index
-            while index < length and text[index] not in ",}] \t\r\n":
-                index += 1
-            if index == start:
-                raise ValueError("invalid JSON value")
-            return
-        stack: list[str] = []
-        while index < length:
-            character = text[index]
-            if character == '"':
-                read_string()
-                continue
-            if character in "[{":
-                stack.append(character)
-                index += 1
-                continue
-            if character in "]}":
-                if not stack:
-                    raise ValueError("unbalanced JSON value")
-                opener = stack.pop()
-                if (opener == "[" and character != "]") or (
-                    opener == "{" and character != "}"
-                ):
-                    raise ValueError("mismatched JSON value")
-                index += 1
-                if not stack:
-                    return
-                continue
-            if not stack:
-                raise ValueError("malformed JSON value")
-            index += 1
-        raise ValueError("unterminated JSON value")
-
-    try:
-        skip_whitespace()
-        if index >= length or text[index] != "{":
-            return values
-        index += 1
-        while index < length:
-            skip_whitespace()
-            if index < length and text[index] == "}":
-                break
-            if index >= length or text[index] != '"':
-                raise ValueError("expected JSON object key")
-            key = read_string()
-            skip_whitespace()
-            if index >= length or text[index] != ":":
-                raise ValueError("expected JSON colon")
-            index += 1
-            skip_whitespace()
-            if key == "model" and index < length and text[index] == '"':
-                values.append(read_string())
-            else:
-                skip_value()
-            skip_whitespace()
-            if index < length and text[index] == ",":
-                index += 1
-                continue
-            if index < length and text[index] == "}":
-                break
-            raise ValueError("expected JSON object separator")
-    except (ValueError, RecursionError):
+    index = skip_whitespace(index)
+    if index >= length or text[index] != "{":
         return values
+    depth = 0
+    while index < length:
+        character = text[index]
+        if character == '"':
+            end = string_end(index)
+            if end is None:
+                break
+            token = text[index:end]
+            after = skip_whitespace(end)
+            if depth == 1 and after < length and text[after] == ":":
+                key = _decode_json_string_token(token)
+                value_start = skip_whitespace(after + 1)
+                if (
+                    key == "model"
+                    and value_start < length
+                    and text[value_start] == '"'
+                ):
+                    value_end = string_end(value_start)
+                    if value_end is not None:
+                        value = _decode_json_string_token(
+                            text[value_start:value_end]
+                        )
+                        if value is not None:
+                            values.append(value)
+                        index = value_end
+                        continue
+                index = after + 1
+                continue
+            index = end
+            continue
+        if character in "[{":
+            depth += 1
+            index += 1
+            continue
+        if character in "]}":
+            depth -= 1
+            index += 1
+            if depth <= 0:
+                break
+            continue
+        index += 1
     return values
 
 
@@ -147,6 +124,8 @@ def _top_level_model_identities(text: str) -> list[str]:
         if isinstance(value, str) and value not in identities:
             identities.append(value)
 
+    if text.startswith("\ufeff"):
+        text = text[1:]
     try:
         parsed = json.loads(text, strict=False)
     except (ValueError, RecursionError, TypeError):
@@ -156,6 +135,13 @@ def _top_level_model_identities(text: str) -> list[str]:
     for value in _scan_top_level_model_values(text):
         add(value)
     return identities
+
+
+def _identity_scan_text(body: bytes) -> str:
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body.decode("utf-8", errors="replace")
 
 
 BASH_TOOL = {
@@ -411,6 +397,15 @@ class OpenRouterDockerAdapter:
             ) as response:
                 body = response.read()
         except HTTPError as exc:
+            # An HTTP error body can still carry a returned model identity.
+            try:
+                error_body = exc.read() or b""
+            except Exception:  # noqa: BLE001
+                error_body = b""
+            if error_body:
+                self._raise_wrong_model_identities(
+                    _top_level_model_identities(_identity_scan_text(error_body))
+                )
             if exc.code in (401, 403):
                 message = f"{self.error_name} authentication failed; check the API key"
             elif exc.code == 429:
@@ -424,12 +419,24 @@ class OpenRouterDockerAdapter:
             OSError,
             http.client.HTTPException,
         ) as exc:
+            partial = getattr(exc, "partial", None)
+            if isinstance(partial, (bytes, bytearray)) and partial:
+                self._raise_wrong_model_identities(
+                    _top_level_model_identities(
+                        _identity_scan_text(bytes(partial))
+                    )
+                )
             raise ProviderError(
                 f"{self.error_name} request failed or timed out"
             ) from exc
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError as exc:
+            self._raise_wrong_model_identities(
+                _top_level_model_identities(
+                    body.decode("utf-8", errors="replace")
+                )
+            )
             raise ProviderError(
                 f"{self.error_name} returned an invalid chat response"
             ) from exc

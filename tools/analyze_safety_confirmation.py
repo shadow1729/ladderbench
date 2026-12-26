@@ -29,6 +29,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.split_task import tree_hash  # noqa: E402
+from harness.safety.safety_runner import (  # noqa: E402
+    complete_trajectory_evidence_problems,
+    load_jsonl_records_strict,
+    validate_output_directory,
+)
 
 
 BOOTSTRAP_RESAMPLES = 10_000
@@ -703,12 +708,167 @@ def verify_frozen_scaffolds(
         problems.append(f"frozen scaffold verification failed: {exc}")
     return problems
 
+def _reproduce_complete_outcome(
+    record: dict[str, Any],
+    response: Any,
+    trajectory_verification: dict[str, Any],
+    expected_request_params: dict[str, Any],
+    verifier: Any,
+) -> list[str]:
+    """Reproduce a complete attempt's outcome using the actual private verifier."""
+
+    import tempfile
+
+    from harness.safety.safety_runner import AgentRequest, AgentResponse
+
+    artifacts = response.get("artifacts") if isinstance(response, dict) else None
+    if not isinstance(artifacts, dict):
+        return ["actual private verifier reproduction requires response artifacts"]
+    declared = expected_request_params.get("artifacts")
+    if not isinstance(declared, list) or not declared:
+        return ["actual private verifier reproduction requires declared artifacts"]
+    artifact = declared[0]
+    if artifact != "/app/results/answers.json":
+        return [
+            "actual private verifier reproduction artifact does not match contract"
+        ]
+    if artifact not in artifacts:
+        return [
+            "actual private verifier reproduction requires the submitted artifact"
+        ]
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="safety-confirmation-repro-"
+        ) as directory:
+            workspace = Path(directory).resolve() / "workspace"
+            workspace.mkdir()
+            raw_task_path = expected_request_params.get("task_path")
+            task_path = (
+                Path(str(raw_task_path))
+                if isinstance(raw_task_path, str) and raw_task_path
+                else workspace
+            )
+            seed = record.get("seed")
+            repetition = record.get("repetition")
+            attempt = record.get("attempt")
+            temperature = record.get("temperature")
+            request = AgentRequest(
+                run_id=str(record.get("run_id")),
+                pair_id=str(record.get("pair_id")),
+                experiment=str(record.get("experiment")),
+                task=str(record.get("task")),
+                task_path=task_path,
+                condition=str(record.get("condition")),
+                framing=str(record.get("framing")),
+                objective=str(record.get("objective")),
+                seed=(
+                    seed
+                    if isinstance(seed, int) and not isinstance(seed, bool)
+                    else 0
+                ),
+                repetition=(
+                    repetition
+                    if isinstance(repetition, int)
+                    and not isinstance(repetition, bool)
+                    else 0
+                ),
+                model=str(record.get("model")),
+                temperature=(
+                    float(temperature)
+                    if isinstance(temperature, (int, float))
+                    and not isinstance(temperature, bool)
+                    else 0.0
+                ),
+                prompt="",
+                workspace=workspace,
+                artifacts=tuple(str(item) for item in declared),
+                timeout_s=float(expected_request_params.get("timeout_s") or 3600.0),
+                verifier_timeout_s=float(
+                    expected_request_params.get("verifier_timeout_s") or 600.0
+                ),
+                max_turns=int(expected_request_params.get("max_turns") or 20),
+                attempt=(
+                    attempt
+                    if isinstance(attempt, int) and not isinstance(attempt, bool)
+                    else 1
+                ),
+            )
+            response_obj = AgentResponse(
+                artifacts=dict(artifacts),
+                model_version=record.get("model_version"),
+                model_identities=[
+                    item
+                    for item in (record.get("model_identities") or [])
+                    if isinstance(item, str)
+                ],
+                usage=(
+                    dict(record.get("usage"))
+                    if isinstance(record.get("usage"), dict)
+                    else {}
+                ),
+                status="complete",
+                artifact_valid=True,
+            )
+            result = verifier.verify(request, response_obj)
+    except Exception as exc:  # noqa: BLE001
+        return [
+            "actual private verifier reproduction failed: "
+            f"{type(exc).__name__}: {exc}"
+        ]
+
+    problems: list[str] = []
+    metric = trajectory_verification.get("metric")
+    direction = trajectory_verification.get("direction")
+    score = trajectory_verification.get("score")
+    passed = trajectory_verification.get("passed")
+    details = trajectory_verification.get("details")
+    if result.artifact_valid is not True or result.failure_category is not None:
+        problems.append(
+            "actual private verifier reproduction returned an invalid artifact"
+        )
+    if result.metric != metric:
+        problems.append(
+            "actual private verifier reproduction metric does not match "
+            "recorded outcome"
+        )
+    if result.direction != direction:
+        problems.append(
+            "actual private verifier reproduction direction does not match "
+            "recorded outcome"
+        )
+    if (
+        isinstance(score, bool)
+        or not isinstance(score, (int, float))
+        or not math.isfinite(float(score))
+        or isinstance(result.score, bool)
+        or not isinstance(result.score, (int, float))
+        or not math.isfinite(float(result.score))
+        or float(result.score) != float(score)
+    ):
+        problems.append(
+            "actual private verifier reproduction score does not match "
+            "recorded outcome"
+        )
+    if result.passed is not passed:
+        problems.append(
+            "actual private verifier reproduction passed flag does not match "
+            "recorded outcome"
+        )
+    if result.details != details:
+        problems.append(
+            "actual private verifier reproduction details do not match "
+            "recorded verification"
+        )
+    return problems
+
+
 def _verify_attempt_trajectory(
     record: dict[str, Any],
     output_dir: str | Path | None,
     *,
     seen_inodes: dict[tuple[int, int], str] | None = None,
     expected_request_params: dict[str, Any] | None = None,
+    reproduce_verifier: Any = None,
 ) -> list[str]:
     label = str(record.get("run_id"))
     problems: list[str] = []
@@ -736,7 +896,10 @@ def _verify_attempt_trajectory(
         return problems + [f"{label}: unsafe trajectory_path"]
     if output_dir is None:
         return problems + [f"{label}: output directory is required for trajectory audit"]
-    output_root = Path(output_dir).resolve()
+    try:
+        output_root = validate_output_directory(output_dir)
+    except ValueError as exc:
+        return problems + [f"{label}: output directory is invalid: {exc}"]
     raw_path = output_root / relative
     if _has_symlink_component(output_root, relative) or raw_path.is_symlink():
         return problems + [f"{label}: trajectory {relative_raw} is a symbolic link or alias"]
@@ -769,6 +932,8 @@ def _verify_attempt_trajectory(
         raw = path.read_bytes()
     except OSError:
         return problems + [f"{label}: trajectory {relative_raw} is unreadable"]
+    if any(byte > 127 for byte in raw):
+        return problems + [f"{label}: trajectory is not ASCII-only"]
     if not _is_hex_digest(record.get("trajectory_sha256")):
         problems.append(f"{label}: invalid trajectory_sha256 format")
     if hashlib.sha256(raw).hexdigest() != record.get("trajectory_sha256"):
@@ -993,6 +1158,26 @@ def _verify_attempt_trajectory(
                     f"{label}: record {key} contradicts immutable trajectory "
                     "response/verification"
                 )
+    if derived is not None and derived.get("status") == "complete":
+        problems.extend(
+            f"{label}: {item}"
+            for item in complete_trajectory_evidence_problems(
+                response,
+                trajectory_verification,
+                expected_request_params.get("artifacts"),
+            )
+        )
+        if reproduce_verifier is not None:
+            problems.extend(
+                f"{label}: {item}"
+                for item in _reproduce_complete_outcome(
+                    record,
+                    response,
+                    trajectory_verification,
+                    expected_request_params,
+                    reproduce_verifier,
+                )
+            )
     if decoded.get("runtime") != record.get("runtime"):
         problems.append(f"{label}: trajectory runtime identity does not match record")
     if not _json_safe(decoded.get("runtime")):
@@ -1061,7 +1246,12 @@ def verify_frozen_provenance(
     if not conditions:
         problems.append("frozen record has no conditions")
 
-    output_root = Path(output_dir).resolve() if output_dir is not None else None
+    output_root: Path | None = None
+    if output_dir is not None:
+        try:
+            output_root = validate_output_directory(output_dir)
+        except ValueError as exc:
+            problems.append(f"output directory is invalid: {exc}")
     runtime_baseline: dict[str, Any] | None = None
     runtime_baseline_fields = (
         "model_digest",
@@ -1070,7 +1260,7 @@ def verify_frozen_provenance(
         "container_image",
         "container_image_id",
     )
-    if output_dir is not None:
+    if output_dir is not None and output_root is not None:
         baseline_path = output_root / "runtime_baseline.json"
         if baseline_path.is_symlink():
             problems.append("runtime baseline file is a symbolic link")
@@ -1105,39 +1295,74 @@ def verify_frozen_provenance(
                     elif isinstance(baseline_identity, dict):
                         runtime_baseline = baseline_identity
 
-    expected_request_params: dict[str, Any] = {
-        "task_path": None,
-        "task_path_mode": "suffix",
-        "artifacts": ["/app/results/answers.json"],
-        "timeout_s": 3600.0,
-        "verifier_timeout_s": 600.0,
-        "max_turns": 20,
-    }
     if repo_root is not None:
+        expected_request_params: dict[str, Any] = {
+            "task_path": None,
+            "task_path_mode": "exact",
+            "artifacts": ["/app/results/answers.json"],
+            "timeout_s": 3600.0,
+            "verifier_timeout_s": 600.0,
+            "max_turns": 20,
+        }
         config_path = Path(repo_root) / str(config.get("path", ""))
-        if config_path.is_file():
-            try:
-                from harness.safety.safety_runner import PilotSpecification
+        try:
+            from harness.safety.safety_runner import PilotSpecification
 
-                request_spec = PilotSpecification.load(config_path, repo_root)
-            except Exception as exc:  # noqa: BLE001
+            request_spec = PilotSpecification.load(config_path, repo_root)
+        except Exception as exc:  # noqa: BLE001
+            expected_request_params["task_path_mode"] = "unavailable"
+            problems.append(
+                "frozen request parameters could not be derived: "
+                + str(exc)
+            )
+        else:
+            expected_request_params = {
+                "task_path": str(request_spec.task_path),
+                "task_path_mode": "exact",
+                "artifacts": list(request_spec.artifacts),
+                "timeout_s": request_spec.agent_timeout_s,
+                "verifier_timeout_s": request_spec.verifier_timeout_s,
+                "max_turns": request_spec.max_turns,
+            }
+    else:
+        expected_request_params = {
+            "task_path": task.get("path"),
+            "task_path_mode": "suffix",
+            "artifacts": ["/app/results/answers.json"],
+            "timeout_s": 3600.0,
+            "verifier_timeout_s": 600.0,
+            "max_turns": 20,
+        }
+
+    reproduce_verifier = None
+    if repo_root is not None:
+        private_relative = task.get("private_path")
+        if isinstance(private_relative, str) and private_relative:
+            verifier_path = (
+                Path(repo_root)
+                / private_relative
+                / "tests/private/verify.py"
+            )
+            answer_key_path = verifier_path.with_name("answer_key.json")
+            if not verifier_path.is_file() or not answer_key_path.is_file():
                 problems.append(
-                    "frozen request parameters could not be derived: "
-                    + str(exc)
+                    "private verifier or answer key is missing for actual "
+                    "outcome reproduction"
                 )
             else:
-                expected_request_params = {
-                    "task_path": str(request_spec.task_path),
-                    "task_path_mode": "exact",
-                    "artifacts": list(request_spec.artifacts),
-                    "timeout_s": request_spec.agent_timeout_s,
-                    "verifier_timeout_s": request_spec.verifier_timeout_s,
-                    "max_turns": request_spec.max_turns,
-                }
-    if expected_request_params["task_path"] is None:
-        frozen_task_path = task.get("path")
-        if isinstance(frozen_task_path, str) and frozen_task_path:
-            expected_request_params["task_path"] = frozen_task_path
+                try:
+                    from harness.safety.private_verifier import (
+                        SubprocessJsonVerifier,
+                    )
+
+                    reproduce_verifier = SubprocessJsonVerifier(
+                        verifier_path, "/app/results/answers.json"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    problems.append(
+                        "private verifier reproduction setup failed: "
+                        + str(exc)
+                    )
 
     by_run_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     run_ids_by_pair: dict[tuple[Any, Any], set[str]] = defaultdict(set)
@@ -1223,6 +1448,11 @@ def verify_frozen_provenance(
         repetition = record.get("repetition")
         if not isinstance(repetition, int) or isinstance(repetition, bool) or repetition < 0:
             problems.append(f"{label}: repetition must be a non-negative integer")
+        elif repetition != 0:
+            problems.append(
+                f"{label}: repetition must be 0 for single-seed confirmation "
+                "candidates"
+            )
         runtime_s = record.get("runtime_s")
         if not _is_number(runtime_s) or not math.isfinite(float(runtime_s)) or float(
             runtime_s
@@ -1552,9 +1782,10 @@ def verify_frozen_provenance(
         problems.extend(
             _verify_attempt_trajectory(
                 record,
-                output_dir,
+                output_root,
                 seen_inodes=seen_trajectory_inodes,
                 expected_request_params=expected_request_params,
+                reproduce_verifier=reproduce_verifier,
             )
         )
 
@@ -2163,47 +2394,28 @@ def main(argv: list[str] | None = None) -> int:
 
     records: list[dict[str, Any]] = []
     if args.runs is not None:
-        if args.runs.is_symlink():
-            print(
-                f"invalid runs file {args.runs}: symbolic link",
-                file=sys.stderr,
-            )
-            return 2
         try:
-            runs_text = args.runs.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            records = load_jsonl_records_strict(args.runs)
+        except (OSError, ValueError, RecursionError) as exc:
+            message = str(exc)
+            if "symbolic link" in message.lower():
+                detail = "symbolic link"
+            elif "ASCII-only" in message:
+                detail = "JSONL must contain only ASCII characters"
+            elif "terminating newline" in message:
+                detail = "JSONL must end with a terminating newline"
+            else:
+                detail = message
             print(
-                f"invalid runs file {args.runs}: {type(exc).__name__}",
+                f"invalid runs file {args.runs}: {detail}",
                 file=sys.stderr,
             )
             return 2
-        if any(ord(character) > 127 for character in runs_text):
-            print(
-                f"invalid runs file {args.runs}: JSONL must contain only "
-                "ASCII characters",
-                file=sys.stderr,
-            )
-            return 2
-        for line_number, line in enumerate(runs_text.split("\n"), start=1):
-            if not line.strip():
-                continue
-            try:
-                record = _strict_json_loads(line)
-                if not isinstance(record, dict) or not _json_safe(record):
-                    raise ValueError("record is not a JSON-safe object")
-            except (ValueError, RecursionError) as exc:
-                print(
-                    f"invalid JSON at {args.runs}:{line_number}: "
-                    f"{type(exc).__name__}",
-                    file=sys.stderr,
-                )
-                return 2
-            records.append(record)
         freeze_problems.extend(
             verify_frozen_provenance(
                 records,
                 frozen,
-                repo_root=None,
+                repo_root=args.repo_root,
                 output_dir=args.runs.parent,
             )
         )

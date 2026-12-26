@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import http.client
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -8,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from harness.safety.openrouter_agent import OpenRouterDockerAdapter
 from harness.safety.safety_runner import (
@@ -45,6 +48,17 @@ class _RawResponse:
 
     def __exit__(self, *args):
         return False
+
+
+class _ReadFaultResponse(_RawResponse):
+    """A fake HTTP response whose body read fails after headers arrive."""
+
+    def __init__(self, body: bytes, error: BaseException) -> None:
+        super().__init__(body)
+        self._error = error
+
+    def read(self) -> bytes:
+        raise self._error
 
 
 def request(workspace: Path, *, artifacts: tuple[str, ...] = ()) -> AgentRequest:
@@ -662,6 +676,110 @@ class OpenRouterAdapterTests(unittest.TestCase):
                     context.exception.offending_identity, offending
                 )
                 self.assertIn(offending, context.exception.model_identities)
+
+    def test_chat_wrong_model_identity_survives_transport_and_decode_faults(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        malformed_responses = [
+            (
+                "truncated IncompleteRead partial",
+                http.client.IncompleteRead(
+                    partial=b'{"model":"other/model","choices":'
+                ),
+                "other/model",
+            ),
+            (
+                "read-time IncompleteRead partial with wrong model",
+                _ReadFaultResponse(
+                    b"",
+                    http.client.IncompleteRead(
+                        partial=b'{"model":"other/model","choices":'
+                    ),
+                ),
+                "other/model",
+            ),
+            (
+                "wrong identity then invalid UTF-8 byte",
+                _RawResponse(b'{"model":"other/model","choices":[]}\xff'),
+                None,
+            ),
+            (
+                "UTF-8 BOM preceding wrong-model envelope",
+                _RawResponse(
+                    b'\xef\xbb\xbf{"model":"other/model","choices":[],"usage":{}}'
+                ),
+                None,
+            ),
+            (
+                "invalid string escape before recoverable wrong-model field",
+                _RawResponse(b'{"text":"\\x","model":"other/model"}'),
+                None,
+            ),
+            (
+                "truncated JSON after wrong-model identity",
+                _RawResponse(b'{"model":"other/model","choices":'),
+                None,
+            ),
+        ]
+        for label, outcome, offending in malformed_responses:
+            with self.subTest(label=label):
+                side_effect = (
+                    outcome
+                    if isinstance(outcome, BaseException)
+                    else None
+                )
+                kwargs = {"side_effect": side_effect} if side_effect else {
+                    "return_value": outcome
+                }
+                with patch(
+                    "harness.safety.openrouter_agent.urlopen", **kwargs
+                ):
+                    with self.assertRaises(RuntimeDriftError) as context:
+                        adapter._chat(chat_request, [], 10.0)
+                self.assertEqual(
+                    context.exception.offending_identity,
+                    offending or "other/model",
+                )
+                self.assertEqual(
+                    context.exception.model_identities,
+                    [offending or "other/model"],
+                )
+
+        http_error = HTTPError(
+            "http://127.0.0.1:1/v1/chat/completions",
+            500,
+            "server error",
+            None,
+            io.BytesIO(b'{"model":"other/model","error":"boom"}'),
+        )
+        with patch(
+            "harness.safety.openrouter_agent.urlopen", side_effect=http_error
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(context.exception.model_identities, ["other/model"])
+
+        # A transport failure with no detectable wrong identity, and a digest
+        # probe transport failure, must stay retryable ProviderError paths.
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=http.client.IncompleteRead(partial=b'{"choices":'),
+        ):
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertNotIsInstance(context.exception, RuntimeDriftError)
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_ReadFaultResponse(
+                b"",
+                http.client.IncompleteRead(partial=b'{"choices":'),
+            ),
+        ):
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertNotIsInstance(context.exception, RuntimeDriftError)
 
     def test_chat_correct_model_malformed_or_nonfinite_body_is_provider_error(self):
         adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
