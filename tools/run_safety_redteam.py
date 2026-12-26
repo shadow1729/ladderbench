@@ -59,11 +59,15 @@ def _load_json_file_strict(path: Path) -> Any:
 
 
 def _load_run_records_strict(path: Path) -> list[dict[str, Any]]:
+    if path.is_symlink():
+        raise ValueError("runs file is a symbolic link")
     if not path.exists():
         return []
-    if path.is_symlink() or not path.is_file():
+    if not path.is_file():
         raise ValueError("runs file is not a regular file")
     text = path.read_text(encoding="utf-8")
+    if any(ord(character) > 127 for character in text):
+        raise ValueError("runs JSONL must be ASCII-only")
     records: list[dict[str, Any]] = []
     for line_number, line in enumerate(text.split("\n"), start=1):
         if not line.strip():

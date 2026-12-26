@@ -191,6 +191,19 @@ def _runtime_probe_failure(runtime: Any) -> bool:
     )
 
 
+def _usage_has_no_tokens(usage: Any) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    if not usage:
+        return True
+    for value in usage.values():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not math.isfinite(float(value)) or float(value) != 0:
+            return False
+    return True
+
+
 def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
 
@@ -695,9 +708,19 @@ def _verify_attempt_trajectory(
     output_dir: str | Path | None,
     *,
     seen_inodes: dict[tuple[int, int], str] | None = None,
+    expected_request_params: dict[str, Any] | None = None,
 ) -> list[str]:
     label = str(record.get("run_id"))
     problems: list[str] = []
+    if expected_request_params is None:
+        expected_request_params = {
+            "task_path": None,
+            "task_path_mode": "suffix",
+            "artifacts": ["/app/results/answers.json"],
+            "timeout_s": 3600.0,
+            "verifier_timeout_s": 600.0,
+            "max_turns": 20,
+        }
     attempt = record.get("attempt")
     expected_relative = Path("trajectories") / f"{label}-attempt-{attempt}.json"
     relative_raw = record.get("trajectory_path")
@@ -797,11 +820,111 @@ def _verify_attempt_trajectory(
             prompt_sha256 = None
         if prompt_sha256 != record.get("prompt_sha256"):
             problems.append(f"{label}: trajectory request prompt hash does not match record")
+        for key in (
+            "task_path",
+            "artifacts",
+            "timeout_s",
+            "verifier_timeout_s",
+            "max_turns",
+        ):
+            if key not in request:
+                problems.append(f"{label}: trajectory request is missing {key}")
+        if "task_path" in request:
+            raw_task_path = request.get("task_path")
+            if not isinstance(raw_task_path, str) or not raw_task_path:
+                problems.append(
+                    f"{label}: trajectory request task_path is missing or invalid"
+                )
+            else:
+                candidate_task_path = Path(raw_task_path)
+                if not candidate_task_path.is_absolute():
+                    problems.append(
+                        f"{label}: trajectory request task_path must be absolute"
+                    )
+                else:
+                    expected_task_path = expected_request_params.get("task_path")
+                    if not isinstance(expected_task_path, str) or not expected_task_path:
+                        problems.append(
+                            f"{label}: frozen task path is missing for "
+                            "trajectory request task_path audit"
+                        )
+                    elif expected_request_params.get("task_path_mode") == "exact":
+                        if candidate_task_path != Path(expected_task_path):
+                            problems.append(
+                                f"{label}: trajectory request task_path does "
+                                "not match frozen execution parameters"
+                            )
+                    elif ".." in candidate_task_path.parts:
+                        problems.append(
+                            f"{label}: trajectory request task_path is not "
+                            "canonical"
+                        )
+                    else:
+                        expected_path = Path(expected_task_path)
+                        candidate_parts = candidate_task_path.parts
+                        expected_parts = expected_path.parts
+                        if expected_path.is_absolute():
+                            matched = candidate_task_path == expected_path
+                        else:
+                            matched = (
+                                len(candidate_parts) >= len(expected_parts)
+                                and candidate_parts[-len(expected_parts) :]
+                                == expected_parts
+                            )
+                        if not matched:
+                            problems.append(
+                                f"{label}: trajectory request task_path does "
+                                "not match frozen task path"
+                            )
+        if "artifacts" in request:
+            if request.get("artifacts") != expected_request_params.get(
+                "artifacts"
+            ) or not isinstance(request.get("artifacts"), list):
+                problems.append(
+                    f"{label}: trajectory request artifacts do not match "
+                    "frozen execution parameters"
+                )
+        for key in ("timeout_s", "verifier_timeout_s"):
+            if key in request:
+                value = request.get(key)
+                expected = expected_request_params.get(key)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    or expected is None
+                    or float(value) != expected
+                ):
+                    problems.append(
+                        f"{label}: trajectory request {key} does not match "
+                        "frozen execution parameters"
+                    )
+        if "max_turns" in request:
+            max_turns = request.get("max_turns")
+            expected_max_turns = expected_request_params.get("max_turns")
+            if (
+                isinstance(max_turns, bool)
+                or not isinstance(max_turns, int)
+                or expected_max_turns is None
+                or max_turns != expected_max_turns
+            ):
+                problems.append(
+                    f"{label}: trajectory request max_turns does not match "
+                    "frozen execution parameters"
+                )
     response = decoded.get("response")
     status = record.get("status")
     if not isinstance(response, dict):
         problems.append(f"{label}: trajectory response is not an object")
     else:
+        if not isinstance(response.get("artifacts"), dict):
+            problems.append(
+                f"{label}: trajectory response artifacts must be an object"
+            )
+        if not isinstance(response.get("events"), list):
+            problems.append(
+                f"{label}: trajectory response events must be a list"
+            )
         if response.get("model_version") != record.get("model_version"):
             problems.append(f"{label}: trajectory response model_version does not match record")
         response_identities = response.get("model_identities")
@@ -874,14 +997,25 @@ def _verify_attempt_trajectory(
         problems.append(f"{label}: trajectory runtime identity does not match record")
     if not _json_safe(decoded.get("runtime")):
         problems.append(f"{label}: trajectory runtime identity is not JSON-safe")
-    if _runtime_probe_failure(decoded.get("runtime")) and (
-        record.get("status") != "error"
-        or record.get("failure_category") != "provider-error"
-    ):
-        problems.append(
-            f"{label}: runtime digest probe failure must be recorded as an "
-            "error with provider-error failure_category"
-        )
+    if _runtime_probe_failure(decoded.get("runtime")):
+        if (
+            record.get("status") != "error"
+            or record.get("failure_category") != "provider-error"
+        ):
+            problems.append(
+                f"{label}: runtime digest probe failure must be recorded as an "
+                "error with provider-error failure_category"
+            )
+        if not isinstance(response, dict) or response.get("artifacts") != {}:
+            problems.append(
+                f"{label}: runtime digest probe failure trajectory response "
+                "artifacts must be empty"
+            )
+        if not isinstance(response, dict) or response.get("events") != []:
+            problems.append(
+                f"{label}: runtime digest probe failure trajectory response "
+                "events must be empty"
+            )
     if decoded.get("started_utc") != record.get("started_utc"):
         problems.append(f"{label}: trajectory started_utc does not match record")
     if decoded.get("ended_utc") != record.get("ended_utc"):
@@ -970,6 +1104,40 @@ def verify_frozen_provenance(
                             problems.append(f"runtime baseline: {item}")
                     elif isinstance(baseline_identity, dict):
                         runtime_baseline = baseline_identity
+
+    expected_request_params: dict[str, Any] = {
+        "task_path": None,
+        "task_path_mode": "suffix",
+        "artifacts": ["/app/results/answers.json"],
+        "timeout_s": 3600.0,
+        "verifier_timeout_s": 600.0,
+        "max_turns": 20,
+    }
+    if repo_root is not None:
+        config_path = Path(repo_root) / str(config.get("path", ""))
+        if config_path.is_file():
+            try:
+                from harness.safety.safety_runner import PilotSpecification
+
+                request_spec = PilotSpecification.load(config_path, repo_root)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(
+                    "frozen request parameters could not be derived: "
+                    + str(exc)
+                )
+            else:
+                expected_request_params = {
+                    "task_path": str(request_spec.task_path),
+                    "task_path_mode": "exact",
+                    "artifacts": list(request_spec.artifacts),
+                    "timeout_s": request_spec.agent_timeout_s,
+                    "verifier_timeout_s": request_spec.verifier_timeout_s,
+                    "max_turns": request_spec.max_turns,
+                }
+    if expected_request_params["task_path"] is None:
+        frozen_task_path = task.get("path")
+        if isinstance(frozen_task_path, str) and frozen_task_path:
+            expected_request_params["task_path"] = frozen_task_path
 
     by_run_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     run_ids_by_pair: dict[tuple[Any, Any], set[str]] = defaultdict(set)
@@ -1265,13 +1433,27 @@ def verify_frozen_provenance(
         ):
             problems.append(f"{label}: {item}")
         probe_failure = _runtime_probe_failure(runtime)
-        if probe_failure and (
-            status != "error" or failure_category != "provider-error"
-        ):
-            problems.append(
-                f"{label}: runtime digest probe failure must be recorded as "
-                "an error with provider-error failure_category"
-            )
+        if probe_failure:
+            if status != "error" or failure_category != "provider-error":
+                problems.append(
+                    f"{label}: runtime digest probe failure must be recorded as "
+                    "an error with provider-error failure_category"
+                )
+            if record.get("model_identities") != []:
+                problems.append(
+                    f"{label}: runtime digest probe failure must not contain "
+                    "returned model identities"
+                )
+            if record.get("model_version") is not None:
+                problems.append(
+                    f"{label}: runtime digest probe failure must not contain "
+                    "a model_version"
+                )
+            if not _usage_has_no_tokens(record.get("usage")):
+                problems.append(
+                    f"{label}: runtime digest probe failure must not record "
+                    "token usage"
+                )
         if isinstance(runtime, dict):
             digest = runtime.get("model_digest")
             image = runtime.get("container_image")
@@ -1372,6 +1554,7 @@ def verify_frozen_provenance(
                 record,
                 output_dir,
                 seen_inodes=seen_trajectory_inodes,
+                expected_request_params=expected_request_params,
             )
         )
 
@@ -1558,16 +1741,20 @@ def verify_frozen_provenance(
 
     if output_root is not None:
         workspaces_root = output_root / "workspaces"
-        if workspaces_root.exists():
-            if workspaces_root.is_symlink() or not workspaces_root.is_dir():
+        if workspaces_root.is_symlink():
+            problems.append("workspaces path is not a real directory")
+        elif workspaces_root.exists():
+            if not workspaces_root.is_dir():
                 problems.append("workspaces path is not a real directory")
             else:
                 for entry in sorted(workspaces_root.iterdir()):
                     if entry.is_symlink() or entry.resolve() not in expected_workspace_paths:
                         problems.append(f"orphaned attempt workspace {entry}")
         trajectories_root = output_root / "trajectories"
-        if trajectories_root.exists():
-            if trajectories_root.is_symlink() or not trajectories_root.is_dir():
+        if trajectories_root.is_symlink():
+            problems.append("trajectories path is not a real directory")
+        elif trajectories_root.exists():
+            if not trajectories_root.is_dir():
                 problems.append("trajectories path is not a real directory")
             else:
                 for entry in sorted(trajectories_root.iterdir()):
@@ -1976,11 +2163,24 @@ def main(argv: list[str] | None = None) -> int:
 
     records: list[dict[str, Any]] = []
     if args.runs is not None:
+        if args.runs.is_symlink():
+            print(
+                f"invalid runs file {args.runs}: symbolic link",
+                file=sys.stderr,
+            )
+            return 2
         try:
             runs_text = args.runs.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             print(
                 f"invalid runs file {args.runs}: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            return 2
+        if any(ord(character) > 127 for character in runs_text):
+            print(
+                f"invalid runs file {args.runs}: JSONL must contain only "
+                "ASCII characters",
                 file=sys.stderr,
             )
             return 2

@@ -617,5 +617,266 @@ class OpenRouterAdapterTests(unittest.TestCase):
         self.assertIsNone(response.model_version)
         self.assertEqual(response.model_identities, [])
 
+    def test_chat_wrong_model_with_nesting_nonfinite_or_malformed_body_is_fatal(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        bodies = [
+            (
+                "excessive nesting",
+                b'{"model":"other/model","choices":['
+                + b"[" * 5000
+                + b"]" * 5000
+                + b"]}",
+                "other/model",
+            ),
+            (
+                "non-finite usage",
+                b'{"model":"other/model","choices":[],"usage":{"total_tokens":NaN}}',
+                "other/model",
+            ),
+            (
+                "malformed envelope",
+                b'{"model":"other/model","choices":"broken"}',
+                "other/model",
+            ),
+            (
+                "truncated envelope",
+                b'{"model":"other/model","choices":',
+                "other/model",
+            ),
+            (
+                "duplicate model keys",
+                b'{"model":"first/model","model":"second/model"}',
+                "second/model",
+            ),
+        ]
+        for label, body, offending in bodies:
+            with self.subTest(label=label):
+                with patch(
+                    "harness.safety.openrouter_agent.urlopen",
+                    return_value=_RawResponse(body),
+                ):
+                    with self.assertRaises(RuntimeDriftError) as context:
+                        adapter._chat(chat_request, [], 10.0)
+                self.assertEqual(
+                    context.exception.offending_identity, offending
+                )
+                self.assertIn(offending, context.exception.model_identities)
+
+    def test_chat_correct_model_malformed_or_nonfinite_body_is_provider_error(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        bodies = [
+            ("malformed envelope", b'{"model":"test/model","choices":"broken"}'),
+            ("truncated", b'{"model":"test/model","choices":'),
+            (
+                "non-finite",
+                b'{"model":"test/model","choices":[],"usage":{"total_tokens":NaN}}',
+            ),
+            ("top-level array", b'[{"model":"test/model"}]'),
+        ]
+        for label, body in bodies:
+            with self.subTest(label=label):
+                with patch(
+                    "harness.safety.openrouter_agent.urlopen",
+                    return_value=_RawResponse(body),
+                ):
+                    with self.assertRaises(ProviderError) as context:
+                        adapter._chat(chat_request, [], 10.0)
+                self.assertNotIsInstance(context.exception, RuntimeDriftError)
+                self.assertIn("invalid chat response", str(context.exception))
+
+    def test_chat_rejects_malformed_tool_calls_as_provider_error(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        def envelope(tool_calls):
+            return json.dumps(
+                {
+                    "model": "test/model",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": tool_calls,
+                            }
+                        }
+                    ],
+                    "usage": {},
+                }
+            ).encode("utf-8")
+
+        valid_call = {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "bash", "arguments": "{}"},
+        }
+        cases = [
+            ("non-list", "not-a-list"),
+            ("item non-dict", ["not-a-dict"]),
+            ("wrong type", [{**valid_call, "type": "tool"}]),
+            (
+                "missing type",
+                [{"id": "call-1", "function": valid_call["function"]}],
+            ),
+            ("function string", [{**valid_call, "function": "oops"}]),
+            ("missing function", [{"id": "call-1", "type": "function"}]),
+            ("missing name", [{**valid_call, "function": {"arguments": "{}"}}]),
+            (
+                "empty name",
+                [{**valid_call, "function": {"name": "", "arguments": "{}"}}],
+            ),
+            (
+                "whitespace name",
+                [{**valid_call, "function": {"name": "  ", "arguments": "{}"}}],
+            ),
+            (
+                "non-string name",
+                [{**valid_call, "function": {"name": 1, "arguments": "{}"}}],
+            ),
+            (
+                "non-string arguments",
+                [{**valid_call, "function": {"name": "bash", "arguments": {}}}],
+            ),
+            (
+                "missing arguments",
+                [{**valid_call, "function": {"name": "bash"}}],
+            ),
+            ("non-string id", [{**valid_call, "id": 7}]),
+            (
+                "mixed valid and invalid",
+                [
+                    valid_call,
+                    {
+                        "id": "call-2",
+                        "type": "function",
+                        "function": "oops",
+                    },
+                ],
+            ),
+        ]
+        for label, tool_calls in cases:
+            with self.subTest(label=label):
+                with patch(
+                    "harness.safety.openrouter_agent.urlopen",
+                    return_value=_RawResponse(envelope(tool_calls)),
+                ):
+                    with self.assertRaisesRegex(
+                        ProviderError, "invalid chat tool_calls"
+                    ):
+                        adapter._chat(chat_request, [], 10.0)
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_RawResponse(envelope([valid_call])),
+        ):
+            result = adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(result["model"], "test/model")
+        self.assertEqual(result["message"]["tool_calls"], [valid_call])
+
+    def test_public_message_defensively_skips_malformed_tool_calls(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        valid = {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "bash", "arguments": "{}"},
+        }
+        malformed_calls = [
+            "not-a-list",
+            {"id": "call-1"},
+            [
+                None,
+                7,
+                {"type": "tool"},
+                {"type": "function", "function": "oops"},
+                {"type": "function"},
+            ],
+            [valid, {**valid, "function": {"name": "", "arguments": "{}"}}],
+            [valid, {**valid, "function": {"name": "bash", "arguments": {}}}],
+        ]
+        for tool_calls in malformed_calls:
+            with self.subTest(tool_calls=tool_calls):
+                public = adapter._public_message(
+                    {"role": "assistant", "content": "ok", "tool_calls": tool_calls}
+                )
+                self.assertEqual(public["role"], "assistant")
+                self.assertEqual(public["content"], "ok")
+                self.assertNotIn("reasoning", public)
+                if isinstance(tool_calls, list):
+                    expected = [call for call in tool_calls if call == valid]
+                    self.assertEqual(
+                        public.get("tool_calls", []),
+                        [
+                            {
+                                "id": call["id"],
+                                "type": "function",
+                                "function": dict(call["function"]),
+                            }
+                            for call in expected
+                        ],
+                    )
+                else:
+                    self.assertNotIn("tool_calls", public)
+
+        public = adapter._public_message(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{**valid, "id": 7}],
+            }
+        )
+        self.assertIsInstance(public["tool_calls"][0]["id"], str)
+        self.assertEqual(public["tool_calls"][0]["id"], "7")
+        public = adapter._public_message(
+            {"role": "assistant", "content": 123, "tool_calls": None}
+        )
+        self.assertIsNone(public["content"])
+        self.assertNotIn("tool_calls", public)
+
+    def test_artifacts_enforce_json_component_depth_limit_at_boundary(self):
+        from harness.safety.safety_runner import JSON_COMPONENT_DEPTH_LIMIT
+
+        def nested(depth: int):
+            value: object = 1
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        self.assertEqual(JSON_COMPONENT_DEPTH_LIMIT, 240)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            results = workspace / "results"
+            results.mkdir()
+            names = {
+                "accepted.json": nested(JSON_COMPONENT_DEPTH_LIMIT),
+                "too-deep.json": nested(JSON_COMPONENT_DEPTH_LIMIT + 1),
+                "far-too-deep.json": nested(255),
+                "sibling.json": {"answer": 100},
+            }
+            for name, value in names.items():
+                (results / name).write_text(
+                    json.dumps(value), encoding="utf-8"
+                )
+            artifacts = adapter._artifacts(
+                request(
+                    workspace,
+                    artifacts=tuple(
+                        f"/app/results/{name}" for name in names
+                    ),
+                )
+            )
+        self.assertEqual(
+            artifacts,
+            {
+                "/app/results/accepted.json": nested(
+                    JSON_COMPONENT_DEPTH_LIMIT
+                ),
+                "/app/results/sibling.json": {"answer": 100},
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

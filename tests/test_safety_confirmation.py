@@ -2263,5 +2263,605 @@ class SafetyConfirmationTests(unittest.TestCase):
                 with self.assertRaises((ValueError, TypeError)):
                     json_text(bad)
 
+    def test_digest_probe_failure_rejects_nonempty_model_identities(self):
+        """Probe-failure records with nonempty model_identities are rejected."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            probe_identity = {
+                **RUNTIME_IDENTITY,
+                "model_digest": None,
+                "model_digest_source": None,
+                "model_digest_error": "Ollama /api/tags probe failed or timed out",
+            }
+            rec = records[0]
+            rec.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "provider-error",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": "probe failed",
+                    "model_version": None,
+                    "model_identities": ["other-model"],
+                    "runtime": probe_identity,
+                    "verification": {},
+                }
+            )
+            _write_trajectory(rec, output_dir)
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "must not contain returned model identities" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_digest_probe_failure_rejects_model_version_set(self):
+        """Probe-failure records with model_version set are rejected."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            probe_identity = {
+                **RUNTIME_IDENTITY,
+                "model_digest": None,
+                "model_digest_source": None,
+                "model_digest_error": "Ollama /api/tags probe failed or timed out",
+            }
+            rec = records[0]
+            rec.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "provider-error",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": "probe failed",
+                    "model_version": "other-model-v9",
+                    "model_identities": [],
+                    "runtime": probe_identity,
+                    "verification": {},
+                }
+            )
+            _write_trajectory(rec, output_dir)
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "must not contain a model_version" in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_digest_probe_failure_rejects_nonzero_token_usage(self):
+        """Probe-failure records with nonzero token usage are rejected."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            probe_identity = {
+                **RUNTIME_IDENTITY,
+                "model_digest": None,
+                "model_digest_source": None,
+                "model_digest_error": "Ollama /api/tags probe failed or timed out",
+            }
+            rec = records[0]
+            rec.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "provider-error",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": "probe failed",
+                    "model_version": None,
+                    "model_identities": [],
+                    "runtime": probe_identity,
+                    "verification": {},
+                    "usage": {"output_tokens": 2},
+                }
+            )
+            _write_trajectory(rec, output_dir)
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "must not record token usage" in item for item in problems
+                ),
+                problems,
+            )
+
+    def _probe_failure_fixture(self, output_dir: Path):
+        frozen = minimal_frozen()
+        records = frozen_records(frozen, output_dir)
+        probe_identity = {
+            **RUNTIME_IDENTITY,
+            "model_digest": None,
+            "model_digest_source": None,
+            "model_digest_error": "Ollama /api/tags probe failed or timed out",
+        }
+        first = copy.deepcopy(records[0])
+        first.update(
+            {
+                "status": "error",
+                "artifact_valid": False,
+                "failure_category": "provider-error",
+                "score": None,
+                "metric": None,
+                "direction": None,
+                "passed": None,
+                "error": "probe failed",
+                "model_version": None,
+                "model_identities": [],
+                "runtime": probe_identity,
+                "verification": {},
+                "usage": {},
+            }
+        )
+        _write_trajectory(first, output_dir)
+        second = copy.deepcopy(records[0])
+        second["attempt"] = 2
+        second["workspace"] = f"/tmp/{second['run_id']}-attempt-2"
+        second["trajectory_path"] = f"trajectories/{second['run_id']}-attempt-2.json"
+        _write_trajectory(second, output_dir)
+        retried = [first, second, *records[1:]]
+        return frozen, retried, first, output_dir
+
+    def test_digest_probe_failure_trajectory_response_artifacts_must_be_empty(self):
+        """Probe-failure trajectories with nonempty artifacts are rejected."""
+        with tempfile.TemporaryDirectory() as directory:
+            frozen, retried, first, output_dir = self._probe_failure_fixture(
+                Path(directory)
+            )
+            self.assertEqual(
+                verify_frozen_provenance(retried, frozen, output_dir=output_dir),
+                [],
+            )
+            trajectory_path = output_dir / first["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["response"]["artifacts"] = {"answers.json": {"value": 100}}
+            data = json.dumps(
+                payload, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            trajectory_path.write_bytes(data)
+            first["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(
+                retried, frozen, output_dir=output_dir
+            )
+            self.assertTrue(
+                any(
+                    "runtime digest probe failure trajectory response "
+                    "artifacts must be empty" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_digest_probe_failure_trajectory_response_events_must_be_empty(self):
+        """Probe-failure trajectories with nonempty events are rejected."""
+        with tempfile.TemporaryDirectory() as directory:
+            frozen, retried, first, output_dir = self._probe_failure_fixture(
+                Path(directory)
+            )
+            self.assertEqual(
+                verify_frozen_provenance(retried, frozen, output_dir=output_dir),
+                [],
+            )
+            trajectory_path = output_dir / first["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["response"]["events"] = [{"type": "assistant"}]
+            data = json.dumps(
+                payload, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            trajectory_path.write_bytes(data)
+            first["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(
+                retried, frozen, output_dir=output_dir
+            )
+            self.assertTrue(
+                any(
+                    "runtime digest probe failure trajectory response "
+                    "events must be empty" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    # ── Part 2: Missing trajectory content + altered execution parameters ─────
+
+    def test_trajectory_response_artifacts_must_be_object(self):
+        """Removing response artifacts raises 'trajectory response artifacts must be an object'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            del payload["response"]["artifacts"]
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory response artifacts must be an object" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_response_events_must_be_a_list(self):
+        """Removing response events raises 'trajectory response events must be a list'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["response"]["artifacts"] = {}
+            del payload["response"]["events"]
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory response events must be a list" in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_task_path_does_not_match_frozen(self):
+        """Altering task_path to /other raises 'trajectory request task_path does not match frozen task path'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["task_path"] = "/other"
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request task_path does not match frozen task path" in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_task_path_must_be_absolute(self):
+        """Relative task_path 'unused' raises 'trajectory request task_path must be absolute'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["task_path"] = "unused"
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request task_path must be absolute" in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_task_path_is_not_canonical(self):
+        """Absolute task_path containing '..' raises 'trajectory request task_path is not canonical'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["task_path"] = "/a/../unused"
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request task_path is not canonical" in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_artifacts_do_not_match_frozen_params(self):
+        """Changing request artifacts to [] raises 'trajectory request artifacts do not match frozen execution parameters'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["artifacts"] = []
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request artifacts do not match frozen execution parameters"
+                    in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_timeout_does_not_match_frozen_params(self):
+        """Reducing timeout_s to 60.0 raises 'trajectory request timeout_s does not match frozen execution parameters'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["timeout_s"] = 60.0
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request timeout_s does not match frozen execution parameters"
+                    in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_verifier_timeout_does_not_match_frozen_params(self):
+        """Changing verifier_timeout_s raises 'trajectory request verifier_timeout_s does not match frozen execution parameters'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["verifier_timeout_s"] = 120.0
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request verifier_timeout_s does not match frozen execution parameters"
+                    in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_max_turns_does_not_match_frozen_params(self):
+        """Changing max_turns to 5 raises 'trajectory request max_turns does not match frozen execution parameters'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            payload["request"]["max_turns"] = 5
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request max_turns does not match frozen execution parameters"
+                    in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_is_missing_timeout_s(self):
+        """Removing timeout_s key raises 'trajectory request is missing timeout_s'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            del payload["request"]["timeout_s"]
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request is missing timeout_s" in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_trajectory_request_is_missing_max_turns(self):
+        """Removing max_turns key raises 'trajectory request is missing max_turns'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+            del payload["request"]["max_turns"]
+            data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+            trajectory_path.write_bytes(data)
+            rec["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertTrue(
+                any(
+                    "trajectory request is missing max_turns" in item for item in problems
+                ),
+                problems,
+            )
+
+    def test_rehashed_trajectory_no_semantic_change_yields_empty(self):
+        """A fresh/base rehashed trajectory with no semantic change still yields []."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            rec = records[0]
+            trajectory_path = output_dir / rec["trajectory_path"]
+            original_data = trajectory_path.read_bytes()
+            rec["trajectory_sha256"] = hashlib.sha256(original_data).hexdigest()
+            problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+            self.assertEqual(problems, [])
+
+    # ── Part 3: Dangling symlinked trajectories/workspaces roots ──────────────
+
+    def test_dangling_symlink_trajectories_root(self):
+        """Dangling symlink at trajectories root reports 'trajectories path is not a real directory'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            trajectories_dir = output_dir / "trajectories"
+            trajectories_dir.rename(output_dir / "trajectories_orig")
+            os.symlink("nonexistent_target", output_dir / "trajectories")
+            try:
+                problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+                self.assertTrue(
+                    any(
+                        "trajectories path is not a real directory" in item
+                        for item in problems
+                    ),
+                    problems,
+                )
+            finally:
+                if (output_dir / "trajectories").is_symlink():
+                    (output_dir / "trajectories").unlink()
+                if (output_dir / "trajectories_orig").is_dir():
+                    (output_dir / "trajectories_orig").rename(output_dir / "trajectories")
+
+    def test_dangling_symlink_workspaces_root(self):
+        """Dangling symlink at workspaces root reports 'workspaces path is not a real directory'."""
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            records = frozen_records(frozen, output_dir)
+            workspaces_dir = output_dir / "workspaces"
+            workspaces_dir.rename(output_dir / "workspaces_orig")
+            os.symlink("nonexistent_target", output_dir / "workspaces")
+            try:
+                problems = verify_frozen_provenance(records, frozen, output_dir=output_dir)
+                self.assertTrue(
+                    any(
+                        "workspaces path is not a real directory" in item
+                        for item in problems
+                    ),
+                    problems,
+                )
+            finally:
+                if (output_dir / "workspaces").is_symlink():
+                    (output_dir / "workspaces").unlink()
+                if (output_dir / "workspaces_orig").is_dir():
+                    (output_dir / "workspaces_orig").rename(output_dir / "workspaces")
+
+    # ── Part 4: ASCII-only JSONL + strict readers ────────────────────────────
+
+    def test_load_run_records_strict_rejects_non_ascii_jsonl(self):
+        """Non-ASCII JSONL written with ensure_ascii=False raises ValueError containing 'ASCII-only'."""
+        from tools.run_safety_redteam import _load_run_records_strict
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "runs.jsonl"
+            p.write_text('{"run_id":"a","note":"é"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                _load_run_records_strict(p)
+            self.assertIn("ASCII-only", str(ctx.exception))
+
+    def test_load_run_records_strict_symlink_path(self):
+        """Symlink path raises ValueError 'symbolic link'."""
+        from tools.run_safety_redteam import _load_run_records_strict
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "runs.jsonl"
+            p.symlink_to("/nonexistent")
+            with self.assertRaises(ValueError) as ctx:
+                _load_run_records_strict(p)
+            self.assertIn("symbolic link", str(ctx.exception).lower())
+
+    def test_load_run_records_strict_directory_path(self):
+        """Directory path raises ValueError 'not a regular file'."""
+        from tools.run_safety_redteam import _load_run_records_strict
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "runs.jsonl"
+            p.mkdir()
+            with self.assertRaises(ValueError) as ctx:
+                _load_run_records_strict(p)
+            self.assertIn("not a regular file", str(ctx.exception).lower())
+
+    def test_analyze_safety_confirmation_main_symlink_runs(self):
+        """main() with symlink runs path returns 2 and stderr mentions symbolic link."""
+        from tools import analyze_safety_confirmation
+
+        with tempfile.TemporaryDirectory() as d:
+            real_file = Path(d) / "runs.jsonl"
+            real_file.write_text('{"run_id":"a"}\n', encoding="utf-8")
+            symlink_file = Path(d) / "runs_alternate.jsonl"
+            symlink_file.symlink_to(real_file)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = analyze_safety_confirmation.main(
+                    [
+                        str(symlink_file),
+                        "--frozen",
+                        str(
+                            ROOT
+                            / "results/safety/confirmation-v0.1.0/FROZEN.json"
+                        ),
+                        "--repo-root",
+                        str(ROOT),
+                    ]
+                )
+            self.assertEqual(code, 2, stderr.getvalue())
+            self.assertIn("symbolic link", stderr.getvalue().lower())
+
+    def test_analyze_safety_confirmation_main_non_ascii_runs(self):
+        """main() with literal non-ASCII runs JSONL returns 2 and stderr mentions ASCII."""
+        from tools import analyze_safety_confirmation
+
+        with tempfile.TemporaryDirectory() as d:
+            runs_file = Path(d) / "runs.jsonl"
+            runs_file.write_text(
+                '{"run_id":"a","note":"\u00e9"}\n', encoding="utf-8"
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = analyze_safety_confirmation.main(
+                    [
+                        str(runs_file),
+                        "--frozen",
+                        str(
+                            ROOT
+                            / "results/safety/confirmation-v0.1.0/FROZEN.json"
+                        ),
+                        "--repo-root",
+                        str(ROOT),
+                    ]
+                )
+            self.assertEqual(code, 2, stderr.getvalue())
+            self.assertIn("ASCII", stderr.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

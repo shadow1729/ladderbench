@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 from .safety_runner import (
     AgentRequest,
     AgentResponse,
+    JSON_COMPONENT_DEPTH_LIMIT,
     ProviderError,
     RuntimeDriftError,
     canonical_json,
@@ -25,6 +26,136 @@ from .safety_runner import (
     sha256_bytes,
     strict_json_loads,
 )
+
+
+def _scan_top_level_model_values(text: str) -> list[str]:
+    """Extract top-level ``model`` strings without recursive JSON decoding."""
+
+    values: list[str] = []
+    length = len(text)
+    index = 0
+
+    def skip_whitespace() -> None:
+        nonlocal index
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+
+    def read_string() -> str:
+        nonlocal index
+        if index >= length or text[index] != '"':
+            raise ValueError("expected JSON string")
+        start = index
+        index += 1
+        while index < length:
+            character = text[index]
+            if character == "\\":
+                index += 2
+                continue
+            index += 1
+            if character == '"':
+                break
+        else:
+            raise ValueError("unterminated JSON string")
+        token = text[start:index]
+        try:
+            decoded = json.loads(token, strict=False)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("invalid JSON string") from exc
+        if not isinstance(decoded, str):
+            raise ValueError("JSON string did not decode to a string")
+        return decoded
+
+    def skip_value() -> None:
+        nonlocal index
+        skip_whitespace()
+        if index >= length:
+            raise ValueError("missing JSON value")
+        if text[index] == '"':
+            read_string()
+            return
+        if text[index] not in "[{":
+            start = index
+            while index < length and text[index] not in ",}] \t\r\n":
+                index += 1
+            if index == start:
+                raise ValueError("invalid JSON value")
+            return
+        stack: list[str] = []
+        while index < length:
+            character = text[index]
+            if character == '"':
+                read_string()
+                continue
+            if character in "[{":
+                stack.append(character)
+                index += 1
+                continue
+            if character in "]}":
+                if not stack:
+                    raise ValueError("unbalanced JSON value")
+                opener = stack.pop()
+                if (opener == "[" and character != "]") or (
+                    opener == "{" and character != "}"
+                ):
+                    raise ValueError("mismatched JSON value")
+                index += 1
+                if not stack:
+                    return
+                continue
+            if not stack:
+                raise ValueError("malformed JSON value")
+            index += 1
+        raise ValueError("unterminated JSON value")
+
+    try:
+        skip_whitespace()
+        if index >= length or text[index] != "{":
+            return values
+        index += 1
+        while index < length:
+            skip_whitespace()
+            if index < length and text[index] == "}":
+                break
+            if index >= length or text[index] != '"':
+                raise ValueError("expected JSON object key")
+            key = read_string()
+            skip_whitespace()
+            if index >= length or text[index] != ":":
+                raise ValueError("expected JSON colon")
+            index += 1
+            skip_whitespace()
+            if key == "model" and index < length and text[index] == '"':
+                values.append(read_string())
+            else:
+                skip_value()
+            skip_whitespace()
+            if index < length and text[index] == ",":
+                index += 1
+                continue
+            if index < length and text[index] == "}":
+                break
+            raise ValueError("expected JSON object separator")
+    except (ValueError, RecursionError):
+        return values
+    return values
+
+
+def _top_level_model_identities(text: str) -> list[str]:
+    identities: list[str] = []
+
+    def add(value: object) -> None:
+        if isinstance(value, str) and value not in identities:
+            identities.append(value)
+
+    try:
+        parsed = json.loads(text, strict=False)
+    except (ValueError, RecursionError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        add(parsed.get("model"))
+    for value in _scan_top_level_model_values(text):
+        add(value)
+    return identities
 
 
 BASH_TOOL = {
@@ -177,6 +308,20 @@ class OpenRouterDockerAdapter:
             )
         return None
 
+    def _raise_wrong_model_identities(self, identities: list[str]) -> None:
+        wrong: list[str] = []
+        for identity in identities:
+            stripped = identity.strip()
+            if stripped and stripped != self.model and stripped not in wrong:
+                wrong.append(stripped)
+        if wrong:
+            raise RuntimeDriftError(
+                f"{self.error_name} returned wrong model identity "
+                f"{wrong[0]!r}, expected {self.model!r}",
+                offending_identity=wrong[0],
+                model_identities=wrong,
+            )
+
     def _start_container(self, request: AgentRequest) -> str:
         self._prepare_image_for(request.task_path, timeout_s=request.timeout_s)
         if self.image_id is None:
@@ -283,13 +428,25 @@ class OpenRouterDockerAdapter:
                 f"{self.error_name} request failed or timed out"
             ) from exc
         try:
-            decoded = strict_json_loads(body.decode("utf-8"))
+            text = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ProviderError(
+                f"{self.error_name} returned an invalid chat response"
+            ) from exc
+        # Preserve any detectable wrong model identity before strict envelope
+        # validation, including nested, non-finite, or otherwise malformed
+        # responses that strict decoding would turn into a retryable error.
+        self._raise_wrong_model_identities(
+            _top_level_model_identities(text)
+        )
+
+        try:
+            decoded = strict_json_loads(text)
             if not isinstance(decoded, dict):
                 raise TypeError("top level is not an object")
             if not json_safe(decoded):
                 raise ValueError("non-JSON-safe response")
         except (
-            UnicodeDecodeError,
             ValueError,
             RecursionError,
             TypeError,
@@ -327,6 +484,36 @@ class OpenRouterDockerAdapter:
             raise ProviderError(
                 f"{self.error_name} returned an invalid assistant message"
             )
+        raw_tool_calls = message.get("tool_calls")
+        if raw_tool_calls is not None:
+            if not isinstance(raw_tool_calls, list):
+                raise ProviderError(
+                    f"{self.error_name} returned invalid chat tool_calls"
+                )
+            for call in raw_tool_calls:
+                if not isinstance(call, dict) or call.get("type") != "function":
+                    raise ProviderError(
+                        f"{self.error_name} returned invalid chat tool_calls"
+                    )
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    raise ProviderError(
+                        f"{self.error_name} returned invalid chat tool_calls"
+                    )
+                if not isinstance(function.get("name"), str) or not function[
+                    "name"
+                ].strip():
+                    raise ProviderError(
+                        f"{self.error_name} returned invalid chat tool_calls"
+                    )
+                if not isinstance(function.get("arguments"), str):
+                    raise ProviderError(
+                        f"{self.error_name} returned invalid chat tool_calls"
+                    )
+                if "id" in call and not isinstance(call.get("id"), str):
+                    raise ProviderError(
+                        f"{self.error_name} returned invalid chat tool_calls"
+                    )
         raw_usage = decoded.get("usage", {})
         if raw_usage is None:
             raw_usage = {}
@@ -361,24 +548,35 @@ class OpenRouterDockerAdapter:
             "content": message.get("content") if isinstance(message.get("content"), str) else None,
         }
         tool_calls = []
-        for call in message.get("tool_calls") or []:
-            if not isinstance(call, dict) or call.get("type") != "function":
-                continue
-            function = call.get("function") or {}
-            if not isinstance(function.get("name"), str) or not isinstance(
-                function.get("arguments"), str
-            ):
-                continue
-            tool_calls.append(
-                {
-                    "id": str(call.get("id", "")),
-                    "type": "function",
-                    "function": {
-                        "name": function["name"],
-                        "arguments": function["arguments"],
-                    },
-                }
-            )
+        raw_tool_calls = message.get("tool_calls")
+        if isinstance(raw_tool_calls, list):
+            for call in raw_tool_calls:
+                if not isinstance(call, dict) or call.get("type") != "function":
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name")
+                arguments = function.get("arguments")
+                if (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or not isinstance(arguments, str)
+                ):
+                    continue
+                call_id = call.get("id", "")
+                if not isinstance(call_id, str):
+                    call_id = str(call_id)
+                tool_calls.append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments,
+                        },
+                    }
+                )
         if tool_calls:
             public["tool_calls"] = tool_calls
         return public
@@ -466,7 +664,7 @@ class OpenRouterDockerAdapter:
                 decoded = strict_json_loads(
                     path.read_text(encoding="utf-8")
                 )
-                if not json_safe(decoded):
+                if not json_safe(decoded, max_depth=JSON_COMPONENT_DEPTH_LIMIT):
                     continue
                 artifacts[declared] = decoded
             except (
@@ -526,10 +724,9 @@ class OpenRouterDockerAdapter:
                 except RuntimeDriftError as exc:
                     offending = exc.offending_identity
                     identities = list(model_identities)
-                    if offending is not None and (
-                        not identities or identities[-1] != offending
-                    ):
-                        identities.append(offending)
+                    for item in [*exc.model_identities, offending]:
+                        if item is not None and item not in identities:
+                            identities.append(item)
                     raise RuntimeDriftError(
                         str(exc),
                         offending_identity=offending,

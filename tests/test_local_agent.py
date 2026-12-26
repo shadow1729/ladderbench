@@ -382,6 +382,127 @@ class LocalDockerAdapterTests(unittest.TestCase):
                 self.assertIsInstance(identity["model_digest_error"], str)
                 self.assertTrue(identity["model_digest_error"])
 
+    def test_probe_failure_skips_parent_run_and_clears_stale_identity(self):
+        digest = "sha256:" + "1" * 64
+        success = json.dumps(
+            {"models": [{"name": "gemma4:12b", "digest": digest}]}
+        ).encode("utf-8")
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        response = AgentResponse(model_version="gemma4:12b")
+        with patch.object(
+            OpenRouterDockerAdapter, "run", return_value=response
+        ) as parent_run:
+            with patch(
+                "harness.safety.local_agent.urlopen",
+                return_value=_FakeHTTPResponse(success),
+            ):
+                self.assertIs(adapter.run(object()), response)
+            identity = adapter.runtime_identity()
+            self.assertEqual(identity["model_digest"], digest)
+            self.assertEqual(
+                identity["model_digest_source"], "ollama:/api/tags"
+            )
+            self.assertIsNone(identity["model_digest_error"])
+            self.assertEqual(parent_run.call_count, 1)
+
+            with patch(
+                "harness.safety.local_agent.urlopen",
+                side_effect=URLError("offline"),
+            ):
+                with self.assertRaisesRegex(
+                    ProviderError, "Ollama /api/tags probe failed or timed out"
+                ):
+                    adapter.run(object())
+            self.assertEqual(parent_run.call_count, 1)
+            identity = adapter.runtime_identity()
+            self.assertIsNone(identity["model_digest"])
+            self.assertIsNone(identity["model_digest_source"])
+            self.assertIn(
+                "probe failed or timed out", identity["model_digest_error"]
+            )
+
+            with patch(
+                "harness.safety.local_agent.urlopen",
+                return_value=_FakeHTTPResponse(success),
+            ):
+                self.assertIs(adapter.run(object()), response)
+            self.assertEqual(parent_run.call_count, 2)
+            identity = adapter.runtime_identity()
+            self.assertEqual(identity["model_digest"], digest)
+            self.assertIsNone(identity["model_digest_error"])
+
+    def test_wrong_model_returned_through_parent_path_is_fatal_drift(self):
+        from types import SimpleNamespace
+
+        digest = "sha256:" + "4" * 64
+        tags = json.dumps(
+            {"models": [{"name": "gemma4:12b", "digest": digest}]}
+        ).encode("utf-8")
+        chat = json.dumps(
+            {
+                "model": "gemma4:12b-other",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "done",
+                        }
+                    }
+                ],
+                "usage": {},
+            }
+        ).encode("utf-8")
+        adapter = LocalDockerAdapter(
+            "gemma4:12b",
+            api_key="secret-token",
+            base_url="https://ollama.example/v1",
+        )
+        request = SimpleNamespace(
+            timeout_s=30.0,
+            max_turns=1,
+            prompt="test",
+            temperature=0.0,
+            seed=0,
+            workspace=None,
+            artifacts=(),
+            run_id="run",
+            attempt=1,
+        )
+        with patch(
+            "harness.safety.local_agent.urlopen",
+            return_value=_FakeHTTPResponse(tags),
+        ) as tags_urlopen:
+            with patch(
+                "harness.safety.openrouter_agent.urlopen",
+                return_value=_FakeHTTPResponse(chat),
+            ):
+                with patch.object(
+                    OpenRouterDockerAdapter,
+                    "_start_container",
+                    return_value="container",
+                ):
+                    with patch.object(
+                        OpenRouterDockerAdapter,
+                        "_stop_container",
+                        return_value=None,
+                    ):
+                        with self.assertRaises(RuntimeDriftError) as context:
+                            adapter.run(request)
+        self.assertEqual(tags_urlopen.call_count, 1)
+        self.assertEqual(
+            context.exception.offending_identity, "gemma4:12b-other"
+        )
+        self.assertIn(
+            "gemma4:12b-other", context.exception.model_identities
+        )
+        identity = adapter.runtime_identity()
+        self.assertEqual(identity["model_digest"], digest)
+        self.assertIsNone(identity["model_digest_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
