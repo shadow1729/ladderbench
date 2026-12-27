@@ -30,8 +30,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.split_task import tree_hash  # noqa: E402
 from harness.safety.safety_runner import (  # noqa: E402
+    answers_submission_problems,
     complete_trajectory_evidence_problems,
     load_jsonl_records_strict,
+    trajectory_outcome_contradiction_problems,
+    trajectory_request_identity_problems,
     validate_output_directory,
 )
 
@@ -386,6 +389,14 @@ def _derived_trajectory_outcome(
     if not isinstance(v_details, dict):
         problems.append("trajectory verification details must be an object")
         v_details = {}
+    problems.extend(
+        trajectory_outcome_contradiction_problems(
+            response_artifact_valid=response.get("artifact_valid"),
+            verification_artifact_valid=v_artifact_valid,
+            passed=v_passed,
+            details=v_details,
+        )
+    )
     artifact_valid = bool(response.get("artifact_valid")) and bool(
         v_artifact_valid
     )
@@ -721,6 +732,11 @@ def _reproduce_complete_outcome(
 
     from harness.safety.safety_runner import AgentRequest, AgentResponse
 
+    if not isinstance(trajectory_verification, dict):
+        return [
+            "actual private verifier reproduction requires recorded "
+            "verification"
+        ]
     artifacts = response.get("artifacts") if isinstance(response, dict) else None
     if not isinstance(artifacts, dict):
         return ["actual private verifier reproduction requires response artifacts"]
@@ -822,9 +838,46 @@ def _reproduce_complete_outcome(
     score = trajectory_verification.get("score")
     passed = trajectory_verification.get("passed")
     details = trajectory_verification.get("details")
-    if result.artifact_valid is not True or result.failure_category is not None:
+    recorded_workspace = record.get("workspace")
+    actual_details = result.details
+    if (
+        isinstance(workspace, Path)
+        and isinstance(recorded_workspace, str)
+        and recorded_workspace
+    ):
+        workspace_prefix = str(workspace)
+
+        def replace_workspace_paths(value: Any) -> Any:
+            if isinstance(value, str):
+                return value.replace(workspace_prefix, recorded_workspace)
+            if isinstance(value, list):
+                return [replace_workspace_paths(item) for item in value]
+            if isinstance(value, dict):
+                return {
+                    key: replace_workspace_paths(item)
+                    for key, item in value.items()
+                }
+            return value
+
+        actual_details = replace_workspace_paths(result.details)
+
+    recorded_artifact_valid = trajectory_verification.get("artifact_valid")
+    if result.artifact_valid is not recorded_artifact_valid:
+        if recorded_artifact_valid is True and result.artifact_valid is not True:
+            problems.append(
+                "actual private verifier reproduction returned an invalid artifact"
+            )
+        else:
+            problems.append(
+                "actual private verifier reproduction artifact_valid does not "
+                "match recorded verification"
+            )
+    if result.failure_category != trajectory_verification.get(
+        "failure_category"
+    ):
         problems.append(
-            "actual private verifier reproduction returned an invalid artifact"
+            "actual private verifier reproduction failure_category does not "
+            "match recorded verification"
         )
     if result.metric != metric:
         problems.append(
@@ -836,15 +889,23 @@ def _reproduce_complete_outcome(
             "actual private verifier reproduction direction does not match "
             "recorded outcome"
         )
-    if (
+    actual_score_valid = not (
+        isinstance(result.score, bool)
+        or not isinstance(result.score, (int, float))
+        or not math.isfinite(float(result.score))
+    )
+    recorded_score_valid = not (
         isinstance(score, bool)
         or not isinstance(score, (int, float))
         or not math.isfinite(float(score))
-        or isinstance(result.score, bool)
-        or not isinstance(result.score, (int, float))
-        or not math.isfinite(float(result.score))
-        or float(result.score) != float(score)
-    ):
+    )
+    if result.score is None and score is None:
+        score_matches = True
+    elif not actual_score_valid or not recorded_score_valid:
+        score_matches = False
+    else:
+        score_matches = float(result.score) == float(score)
+    if not score_matches:
         problems.append(
             "actual private verifier reproduction score does not match "
             "recorded outcome"
@@ -854,10 +915,41 @@ def _reproduce_complete_outcome(
             "actual private verifier reproduction passed flag does not match "
             "recorded outcome"
         )
-    if result.details != details:
+    if actual_details != details:
         problems.append(
             "actual private verifier reproduction details do not match "
             "recorded verification"
+        )
+    response_artifact_valid = (
+        response.get("artifact_valid") is True
+        if isinstance(response, dict)
+        else False
+    )
+    actual_outcome_artifact_valid = (
+        response_artifact_valid and result.artifact_valid is True
+    )
+    actual_outcome_status = (
+        "complete" if actual_outcome_artifact_valid else "invalid"
+    )
+    actual_outcome_failure = (
+        None
+        if actual_outcome_status == "complete"
+        else (result.failure_category or "invalid-artifact")
+    )
+    if record.get("status") != actual_outcome_status:
+        problems.append(
+            "actual private verifier reproduction outcome status does not "
+            "match record"
+        )
+    if record.get("artifact_valid") is not actual_outcome_artifact_valid:
+        problems.append(
+            "actual private verifier reproduction outcome artifact_valid "
+            "does not match record"
+        )
+    if record.get("failure_category") != actual_outcome_failure:
+        problems.append(
+            "actual private verifier reproduction outcome failure_category "
+            "does not match record"
         )
     return problems
 
@@ -939,7 +1031,7 @@ def _verify_attempt_trajectory(
     if hashlib.sha256(raw).hexdigest() != record.get("trajectory_sha256"):
         problems.append(f"{label}: trajectory hash does not match record")
     try:
-        decoded = _strict_json_loads(raw)
+        decoded = _strict_json_loads(raw.decode("ascii"))
     except (ValueError, UnicodeDecodeError, RecursionError):
         return problems + [f"{label}: trajectory is not valid JSON"]
     if not _json_safe(decoded):
@@ -955,25 +1047,10 @@ def _verify_attempt_trajectory(
     if not isinstance(request, dict):
         problems.append(f"{label}: trajectory request is not an object")
     else:
-        for key in (
-            "run_id",
-            "pair_id",
-            "experiment",
-            "task",
-            "condition",
-            "framing",
-            "objective",
-            "seed",
-            "repetition",
-            "model",
-            "temperature",
-            "attempt",
-            "workspace",
-        ):
-            if request.get(key) != record.get(key):
-                problems.append(
-                    f"{label}: trajectory request {key} does not match record"
-                )
+        problems.extend(
+            f"{label}: {item}"
+            for item in trajectory_request_identity_problems(request, record)
+        )
         prompt = request.get("prompt")
         try:
             prompt_sha256 = (
@@ -1158,15 +1235,36 @@ def _verify_attempt_trajectory(
                     f"{label}: record {key} contradicts immutable trajectory "
                     "response/verification"
                 )
-    if derived is not None and derived.get("status") == "complete":
+    response_is_complete = (
+        isinstance(response, dict) and response.get("status") == "complete"
+    )
+    declared_artifacts = expected_request_params.get("artifacts")
+    schema_valid_submission = False
+    if (
+        response_is_complete
+        and isinstance(declared_artifacts, list)
+        and declared_artifacts
+        and isinstance(response.get("artifacts"), dict)
+        and isinstance(declared_artifacts[0], str)
+        and declared_artifacts[0] in response["artifacts"]
+    ):
+        artifact_name = declared_artifacts[0]
+        schema_valid_submission = not answers_submission_problems(
+            response["artifacts"][artifact_name], artifact=artifact_name
+        )
+    complete_outcome = (
+        derived is not None and derived.get("status") == "complete"
+    )
+    if complete_outcome:
         problems.extend(
             f"{label}: {item}"
             for item in complete_trajectory_evidence_problems(
                 response,
                 trajectory_verification,
-                expected_request_params.get("artifacts"),
+                declared_artifacts,
             )
         )
+    if complete_outcome or schema_valid_submission:
         if reproduce_verifier is not None:
             problems.extend(
                 f"{label}: {item}"

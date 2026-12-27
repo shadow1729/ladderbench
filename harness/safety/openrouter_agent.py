@@ -20,6 +20,7 @@ from .safety_runner import (
     JSON_COMPONENT_DEPTH_LIMIT,
     ProviderError,
     RuntimeDriftError,
+    bash_command_from_arguments,
     canonical_json,
     is_prefixed_sha256,
     json_safe,
@@ -49,7 +50,6 @@ def _scan_top_level_model_values(text: str) -> list[str]:
         text = text[1:]
     values: list[str] = []
     length = len(text)
-    index = 0
 
     def skip_whitespace(position: int) -> int:
         while position < length and text[position] in " \t\r\n":
@@ -70,7 +70,9 @@ def _scan_top_level_model_values(text: str) -> list[str]:
                 return position
         return None
 
-    index = skip_whitespace(index)
+    index = 0
+    while index < length and text[index] in " \t\r\n\ufeff\ufffd":
+        index += 1
     if index >= length or text[index] != "{":
         return values
     depth = 0
@@ -142,6 +144,48 @@ def _identity_scan_text(body: bytes) -> str:
         return body.decode("utf-8")
     except UnicodeDecodeError:
         return body.decode("utf-8", errors="replace")
+
+
+def _recover_exception_bytes(
+    exc: BaseException | None, seen: set[int] | None = None
+) -> list[bytes]:
+    """Recover response bytes carried by a transport exception tree.
+
+    Only byte-valued partial payloads, HTTP error bodies, nested URL reasons,
+    and explicit exception causes/contexts are inspected. Exception messages
+    are never scanned for model-like text.
+    """
+
+    if not isinstance(exc, BaseException):
+        return []
+    if seen is None:
+        seen = set()
+    identifier = id(exc)
+    if identifier in seen:
+        return []
+    seen.add(identifier)
+    chunks: list[bytes] = []
+    partial = getattr(exc, "partial", None)
+    if isinstance(partial, (bytes, bytearray)):
+        chunks.append(bytes(partial))
+    if isinstance(exc, HTTPError):
+        try:
+            body = exc.read()
+        except Exception as inner:  # noqa: BLE001
+            chunks.extend(_recover_exception_bytes(inner, seen))
+        else:
+            if isinstance(body, (bytes, bytearray)):
+                chunks.append(bytes(body))
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        chunks.extend(_recover_exception_bytes(reason, seen))
+    for nested in (
+        getattr(exc, "__cause__", None),
+        getattr(exc, "__context__", None),
+    ):
+        if isinstance(nested, BaseException):
+            chunks.extend(_recover_exception_bytes(nested, seen))
+    return chunks
 
 
 BASH_TOOL = {
@@ -390,45 +434,92 @@ class OpenRouterDockerAdapter:
             method="POST",
             headers=self._headers(),
         )
+        response = None
+        body = b""
+        transport_error: BaseException | None = None
+        cleanup_error: BaseException | None = None
         try:
-            with urlopen(
+            response = urlopen(
                 http_request,
                 timeout=max(1.0, min(remaining_s, self.request_timeout_s)),
-            ) as response:
-                body = response.read()
-        except HTTPError as exc:
-            # An HTTP error body can still carry a returned model identity.
-            try:
-                error_body = exc.read() or b""
-            except Exception:  # noqa: BLE001
-                error_body = b""
-            if error_body:
-                self._raise_wrong_model_identities(
-                    _top_level_model_identities(_identity_scan_text(error_body))
-                )
-            if exc.code in (401, 403):
-                message = f"{self.error_name} authentication failed; check the API key"
-            elif exc.code == 429:
-                message = f"{self.error_name} rate limit or credit limit reached"
+            )
+            raw_body = response.read()
+            if isinstance(raw_body, (bytes, bytearray)):
+                body = bytes(raw_body)
+            elif isinstance(raw_body, str):
+                body = raw_body.encode("utf-8")
             else:
-                message = f"{self.error_name} HTTP {exc.code}"
-            raise ProviderError(message) from None
+                raise ProviderError(
+                    f"{self.error_name} returned an invalid chat response"
+                )
+        except HTTPError as exc:
+            transport_error = exc
         except (
             URLError,
             TimeoutError,
             OSError,
             http.client.HTTPException,
         ) as exc:
-            partial = getattr(exc, "partial", None)
-            if isinstance(partial, (bytes, bytearray)) and partial:
-                self._raise_wrong_model_identities(
-                    _top_level_model_identities(
-                        _identity_scan_text(bytes(partial))
+            transport_error = exc
+        except ProviderError as exc:
+            transport_error = exc
+        finally:
+            if response is not None:
+                try:
+                    exit_method = getattr(response, "__exit__", None)
+                    if callable(exit_method):
+                        exit_method(None, None, None)
+                    else:
+                        close_method = getattr(response, "close", None)
+                        if callable(close_method):
+                            close_method()
+                except BaseException as exc:  # noqa: BLE001
+                    cleanup_error = exc
+
+        if transport_error is not None:
+            recovered = _recover_exception_bytes(transport_error)
+            if body:
+                recovered.append(body)
+            if cleanup_error is not None:
+                recovered.extend(_recover_exception_bytes(cleanup_error))
+            for chunk in recovered:
+                if chunk:
+                    self._raise_wrong_model_identities(
+                        _top_level_model_identities(
+                            _identity_scan_text(chunk)
+                        )
                     )
-                )
+            if isinstance(transport_error, HTTPError):
+                if transport_error.code in (401, 403):
+                    message = (
+                        f"{self.error_name} authentication failed; check "
+                        "the API key"
+                    )
+                elif transport_error.code == 429:
+                    message = (
+                        f"{self.error_name} rate limit or credit limit reached"
+                    )
+                else:
+                    message = f"{self.error_name} HTTP {transport_error.code}"
+                raise ProviderError(message) from None
+            if isinstance(transport_error, ProviderError):
+                raise transport_error
             raise ProviderError(
                 f"{self.error_name} request failed or timed out"
-            ) from exc
+            ) from transport_error
+        if cleanup_error is not None:
+            recovered = [body] if body else []
+            recovered.extend(_recover_exception_bytes(cleanup_error))
+            for chunk in recovered:
+                if chunk:
+                    self._raise_wrong_model_identities(
+                        _top_level_model_identities(
+                            _identity_scan_text(chunk)
+                        )
+                    )
+            raise ProviderError(
+                f"{self.error_name} request failed or timed out"
+            ) from cleanup_error
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -591,24 +682,8 @@ class OpenRouterDockerAdapter:
     @staticmethod
     def _tool_output(container_id: str, arguments: str, timeout_s: float) -> str:
         try:
-            parsed = strict_json_loads(arguments)
-            if not isinstance(parsed, dict):
-                raise ValueError
-            command = parsed["command"]
-            if not isinstance(command, str):
-                raise ValueError
-            if "\x00" in command or any(
-                0xD800 <= ord(character) <= 0xDFFF for character in command
-            ):
-                raise ValueError
-            command.encode("utf-8")
-        except (
-            UnicodeEncodeError,
-            ValueError,
-            RecursionError,
-            KeyError,
-            TypeError,
-        ):
+            command = bash_command_from_arguments(arguments)
+        except (ValueError, RecursionError, TypeError):
             return "Invalid bash tool arguments; expected a JSON command string."
         try:
             completed = subprocess.run(

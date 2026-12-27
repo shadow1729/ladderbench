@@ -10,7 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from harness.safety.openrouter_agent import OpenRouterDockerAdapter
 from harness.safety.safety_runner import (
@@ -576,6 +576,11 @@ class OpenRouterAdapterTests(unittest.TestCase):
 
         cases = [
             ("{not json", "invalid json"),
+            (json.dumps(["not", "an", "object"]), "non-object JSON"),
+            (
+                json.dumps({"command": "true", "extra": 1}),
+                "extra argument key",
+            ),
             (json.dumps({"command": 123}), "non-string command int"),
             (json.dumps({"command": None}), "non-string command null"),
             (json.dumps({"command": [1, 2]}), "non-string command list"),
@@ -780,6 +785,164 @@ class OpenRouterAdapterTests(unittest.TestCase):
             with self.assertRaises(ProviderError) as context:
                 adapter._chat(chat_request, [], 10.0)
         self.assertNotIsInstance(context.exception, RuntimeDriftError)
+
+    def test_chat_recovers_wrong_identity_from_nested_http_and_cleanup_faults(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        class ReadFaultHTTPError(HTTPError):
+            def __init__(self, error):
+                super().__init__(
+                    "http://127.0.0.1:1/v1/chat/completions",
+                    500,
+                    "server error",
+                    None,
+                    None,
+                )
+                self._read_error = error
+
+            def read(self):
+                raise self._read_error
+
+        class CleanupFaultResponse(_RawResponse):
+            def __init__(self, body: bytes):
+                super().__init__(body)
+
+            def __exit__(self, *args):
+                raise OSError("cleanup failed")
+
+        read_fault = ReadFaultHTTPError(
+            http.client.IncompleteRead(
+                partial=b'{"model":"other/model","choices":'
+            )
+        )
+        url_error = URLError(
+            http.client.IncompleteRead(
+                partial=b'{"model":"other/model","choices":'
+            )
+        )
+        cleanup_fault = CleanupFaultResponse(
+            b'{"model":"other/model","choices":[],"usage":{}}'
+        )
+        invalid_prefix = b'\xff{"model":"other/model","choices":[],"usage":{}}'
+        fault_cases = [
+            ("HTTP error body read partial", {"side_effect": read_fault}),
+            ("nested URL reason partial", {"side_effect": url_error}),
+            ("cleanup failure after complete wrong body", {"return_value": cleanup_fault}),
+            ("invalid UTF-8 before wrong envelope", {"return_value": _RawResponse(invalid_prefix)}),
+        ]
+        for label, kwargs in fault_cases:
+            with self.subTest(label=label):
+                with patch("harness.safety.openrouter_agent.urlopen", **kwargs):
+                    with self.assertRaises(RuntimeDriftError) as context:
+                        adapter._chat(chat_request, [], 10.0)
+                self.assertEqual(
+                    context.exception.offending_identity, "other/model"
+                )
+                self.assertEqual(
+                    context.exception.model_identities, ["other/model"]
+                )
+        read_fault.close()
+
+        correct_cleanup_fault = CleanupFaultResponse(
+            b'{"model":"test/model","choices":[],"usage":{}}'
+        )
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=correct_cleanup_fault,
+        ):
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertNotIsInstance(context.exception, RuntimeDriftError)
+
+        # Arbitrary exception message text is not a returned response body.
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=URLError('{"model":"other/model"}'),
+        ):
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertNotIsInstance(context.exception, RuntimeDriftError)
+
+    def test_chat_nested_model_like_fields_do_not_trigger_runtime_drift(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        correct_body = json.dumps(
+            {
+                "model": "test/model",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "ok",
+                            "model": "other/model",
+                            "metadata": {"model": "other/model"},
+                        }
+                    }
+                ],
+                "usage": {},
+            }
+        ).encode("utf-8")
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_RawResponse(correct_body),
+        ):
+            result = adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(result["model"], "test/model")
+
+        bodies = [
+            (
+                "nested message model",
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "x",
+                                "model": "other/model",
+                            }
+                        }
+                    ],
+                    "usage": {},
+                },
+            ),
+            (
+                "nested error model",
+                {
+                    "error": {"model": "other/model"},
+                    "choices": [],
+                    "usage": {},
+                },
+            ),
+            (
+                "nested metadata model",
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "x",
+                                "metadata": {"model": "other/model"},
+                            }
+                        }
+                    ],
+                    "usage": {},
+                },
+            ),
+        ]
+        for label, envelope in bodies:
+            with self.subTest(label=label):
+                body = json.dumps(envelope).encode("utf-8")
+                with patch(
+                    "harness.safety.openrouter_agent.urlopen",
+                    return_value=_RawResponse(body),
+                ):
+                    with self.assertRaises(ProviderError) as context:
+                        adapter._chat(chat_request, [], 10.0)
+                self.assertNotIsInstance(
+                    context.exception, RuntimeDriftError
+                )
 
     def test_chat_correct_model_malformed_or_nonfinite_body_is_provider_error(self):
         adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
