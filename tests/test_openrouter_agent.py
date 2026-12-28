@@ -786,6 +786,170 @@ class OpenRouterAdapterTests(unittest.TestCase):
                 adapter._chat(chat_request, [], 10.0)
         self.assertNotIsInstance(context.exception, RuntimeDriftError)
 
+    @staticmethod
+    def _fragmented_http_response(prefix: bytes, suffix: bytes):
+        raw = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + format(len(prefix), "x").encode("ascii")
+            + b"\r\n"
+            + prefix
+            + b"\r\n"
+            + format(len(suffix) + 4, "x").encode("ascii")
+            + b"\r\n"
+            + suffix
+        )
+
+        class Socket:
+            def __init__(self) -> None:
+                self._file = io.BytesIO(raw)
+
+            def makefile(self, mode, buffering=0):
+                return self._file
+
+            def close(self) -> None:
+                pass
+
+        response = http.client.HTTPResponse(Socket())
+        response.begin()
+        return response
+
+    def test_chat_recovers_fragmented_chunked_response_and_http_error(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        prefix = b'{"id":"abc","mode'
+        suffix = b'l":"other/model","choices":'
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=self._fragmented_http_response(prefix, suffix),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(
+            context.exception.model_identities, ["other/model"]
+        )
+
+        inner = http.client.IncompleteRead(partial=suffix)
+        outer = http.client.IncompleteRead(partial=prefix)
+        outer.__cause__ = inner
+
+        class FragmentedBody:
+            def read(self):
+                raise outer
+
+            def close(self):
+                return None
+
+        http_error = HTTPError(
+            "http://127.0.0.1:1/v1/chat/completions",
+            500,
+            "server error",
+            None,
+            FragmentedBody(),
+        )
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=http_error,
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(
+            context.exception.model_identities, ["other/model"]
+        )
+        http_error.close()
+
+    def test_chat_recovers_wrong_model_across_invalid_utf8_gap(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        prefix = b'{"id":"abc\xff","mode'
+        suffix = b'l":"other/model","choices":'
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=self._fragmented_http_response(prefix, suffix),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(
+            context.exception.model_identities, ["other/model"]
+        )
+
+        gap_body = b'{"model"\xff:"other/model","choices":'
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_RawResponse(gap_body),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+
+    def test_chat_generic_wrapper_context_recovers_drift_or_reraises(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        wrapper = RuntimeError("transport wrapper")
+        wrapper.__cause__ = http.client.IncompleteRead(
+            partial=b'{"model":"other/model","choices":'
+        )
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=wrapper,
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(
+            context.exception.model_identities, ["other/model"]
+        )
+
+        plain_wrapper = RuntimeError("harness failure")
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=plain_wrapper,
+        ):
+            with self.assertRaises(RuntimeError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertIs(context.exception, plain_wrapper)
+        self.assertNotIsInstance(context.exception, ProviderError)
+
+    def test_chat_collects_multiple_wrong_identities_from_fragments(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        outer = http.client.IncompleteRead(
+            partial=b'{"model":"first/model","x":1} '
+        )
+        inner = http.client.IncompleteRead(
+            partial=b'{"model":"second/model","x":'
+        )
+        outer.__cause__ = inner
+        wrapper = RuntimeError("wrapper")
+        wrapper.__cause__ = outer
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=wrapper,
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "first/model")
+        self.assertEqual(
+            context.exception.model_identities,
+            ["first/model", "second/model"],
+        )
+
+    def test_chat_correct_top_level_model_with_nested_model_in_second_fragment(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        prefix = b'{"model":"test/model","meta'
+        suffix = b'":{"model":"other/model"},"choices":'
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=self._fragmented_http_response(prefix, suffix),
+        ):
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertNotIsInstance(context.exception, RuntimeDriftError)
+
     def test_chat_recovers_wrong_identity_from_nested_http_and_cleanup_faults(self):
         adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
         chat_request = SimpleNamespace(temperature=0.0, seed=0)

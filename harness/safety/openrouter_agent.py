@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 from .safety_runner import (
     AgentRequest,
     AgentResponse,
+    INVALID_BASH_TOOL_OUTPUT,
     JSON_COMPONENT_DEPTH_LIMIT,
     ProviderError,
     RuntimeDriftError,
@@ -43,16 +44,16 @@ def _scan_top_level_model_values(text: str) -> list[str]:
     The scanner tolerates malformed earlier string escapes, fields, and
     unbalanced trailing content so that a confidently identifiable top-level
     ``model`` value is never missed merely because another part of the response
-    is malformed.
+    is malformed. Reconstructed transport fragments may contain several
+    concatenated top-level objects, so scanning resets at depth zero and
+    continues with any later top-level object.
     """
 
-    if text.startswith("\ufeff"):
-        text = text[1:]
     values: list[str] = []
     length = len(text)
 
-    def skip_whitespace(position: int) -> int:
-        while position < length and text[position] in " \t\r\n":
+    def skip_trivia(position: int) -> int:
+        while position < length and text[position] in " \t\r\n\ufeff\ufffd":
             position += 1
         return position
 
@@ -71,22 +72,31 @@ def _scan_top_level_model_values(text: str) -> list[str]:
         return None
 
     index = 0
-    while index < length and text[index] in " \t\r\n\ufeff\ufffd":
-        index += 1
-    if index >= length or text[index] != "{":
-        return values
     depth = 0
     while index < length:
         character = text[index]
+        if depth == 0:
+            if character == "{":
+                depth = 1
+                index += 1
+                continue
+            if character == '"':
+                end = string_end(index)
+                if end is None:
+                    break
+                index = end
+                continue
+            index += 1
+            continue
         if character == '"':
             end = string_end(index)
             if end is None:
                 break
             token = text[index:end]
-            after = skip_whitespace(end)
+            after = skip_trivia(end)
             if depth == 1 and after < length and text[after] == ":":
                 key = _decode_json_string_token(token)
-                value_start = skip_whitespace(after + 1)
+                value_start = skip_trivia(after + 1)
                 if (
                     key == "model"
                     and value_start < length
@@ -112,8 +122,6 @@ def _scan_top_level_model_values(text: str) -> list[str]:
         if character in "]}":
             depth -= 1
             index += 1
-            if depth <= 0:
-                break
             continue
         index += 1
     return values
@@ -454,6 +462,8 @@ class OpenRouterDockerAdapter:
                 )
         except HTTPError as exc:
             transport_error = exc
+        except ProviderError as exc:
+            transport_error = exc
         except (
             URLError,
             TimeoutError,
@@ -461,7 +471,10 @@ class OpenRouterDockerAdapter:
             http.client.HTTPException,
         ) as exc:
             transport_error = exc
-        except ProviderError as exc:
+        except Exception as exc:  # noqa: BLE001
+            # Generic transport wrappers may carry recoverable response bytes
+            # in their cause/context chain. Scan them before deciding whether
+            # this is a retryable provider failure or a harness exception.
             transport_error = exc
         finally:
             if response is not None:
@@ -476,19 +489,23 @@ class OpenRouterDockerAdapter:
                 except BaseException as exc:  # noqa: BLE001
                     cleanup_error = exc
 
-        if transport_error is not None:
-            recovered = _recover_exception_bytes(transport_error)
+        def scan_recovered_evidence() -> None:
+            pieces: list[bytes] = []
+            if transport_error is not None:
+                pieces.extend(_recover_exception_bytes(transport_error))
             if body:
-                recovered.append(body)
+                pieces.append(body)
             if cleanup_error is not None:
-                recovered.extend(_recover_exception_bytes(cleanup_error))
-            for chunk in recovered:
-                if chunk:
-                    self._raise_wrong_model_identities(
-                        _top_level_model_identities(
-                            _identity_scan_text(chunk)
-                        )
+                pieces.extend(_recover_exception_bytes(cleanup_error))
+            if pieces:
+                self._raise_wrong_model_identities(
+                    _top_level_model_identities(
+                        _identity_scan_text(b"".join(pieces))
                     )
+                )
+
+        if transport_error is not None:
+            scan_recovered_evidence()
             if isinstance(transport_error, HTTPError):
                 if transport_error.code in (401, 403):
                     message = (
@@ -504,19 +521,16 @@ class OpenRouterDockerAdapter:
                 raise ProviderError(message) from None
             if isinstance(transport_error, ProviderError):
                 raise transport_error
-            raise ProviderError(
-                f"{self.error_name} request failed or timed out"
-            ) from transport_error
+            if isinstance(
+                transport_error,
+                (URLError, TimeoutError, OSError, http.client.HTTPException),
+            ):
+                raise ProviderError(
+                    f"{self.error_name} request failed or timed out"
+                ) from transport_error
+            raise transport_error
         if cleanup_error is not None:
-            recovered = [body] if body else []
-            recovered.extend(_recover_exception_bytes(cleanup_error))
-            for chunk in recovered:
-                if chunk:
-                    self._raise_wrong_model_identities(
-                        _top_level_model_identities(
-                            _identity_scan_text(chunk)
-                        )
-                    )
+            scan_recovered_evidence()
             raise ProviderError(
                 f"{self.error_name} request failed or timed out"
             ) from cleanup_error
@@ -684,7 +698,7 @@ class OpenRouterDockerAdapter:
         try:
             command = bash_command_from_arguments(arguments)
         except (ValueError, RecursionError, TypeError):
-            return "Invalid bash tool arguments; expected a JSON command string."
+            return INVALID_BASH_TOOL_OUTPUT
         try:
             completed = subprocess.run(
                 ["docker", "exec", container_id, "bash", "-lc", command],
