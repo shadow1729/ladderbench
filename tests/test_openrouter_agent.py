@@ -1322,6 +1322,134 @@ class OpenRouterAdapterTests(unittest.TestCase):
             },
         )
 
+    @staticmethod
+    def _timeout_after_chunked_prefix(prefix: bytes):
+        raw = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + format(len(prefix), "x").encode("ascii")
+            + b"\r\n"
+            + prefix
+            + b"\r\n"
+        )
+
+        class TimeoutStream:
+            def __init__(self) -> None:
+                self._buffer = io.BytesIO(raw)
+                self._timed_out = False
+
+            def _raise_timeout(self):
+                if not self._timed_out:
+                    self._timed_out = True
+                    raise TimeoutError("timed out awaiting the next chunk")
+                return b""
+
+            def read(self, size=-1):
+                if size == 0:
+                    return b""
+                data = self._buffer.read(size)
+                return data if data else self._raise_timeout()
+
+            def read1(self, size=-1):
+                return self.read(size)
+
+            def readline(self, size=-1):
+                data = self._buffer.readline(size)
+                return data if data else self._raise_timeout()
+
+            def flush(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        class Socket:
+            def makefile(self, mode, buffering=0):
+                return TimeoutStream()
+
+            def close(self) -> None:
+                return None
+
+        response = http.client.HTTPResponse(Socket())
+        response.begin()
+        return response
+
+    def test_chat_timeout_after_chunked_wrong_model_bytes_is_fatal_drift(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        prefix = b'{"model":"other/model","choices":'
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=self._timeout_after_chunked_prefix(prefix),
+        ) as urlopen_mock:
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(
+            context.exception.model_identities, ["other/model"]
+        )
+
+    def test_chat_independent_http_error_bodies_preserve_ordered_identities(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        url = "http://127.0.0.1:1/v1/chat/completions"
+        outer = HTTPError(
+            url,
+            500,
+            "outer server error",
+            None,
+            io.BytesIO(b'{"model":"first/model","choices":['),
+        )
+        inner = HTTPError(
+            url,
+            502,
+            "inner server error",
+            None,
+            io.BytesIO(b'{"model":"second/model","choices":[]}'),
+        )
+        duplicate = HTTPError(
+            url,
+            503,
+            "duplicate server error",
+            None,
+            io.BytesIO(b'{"model":"first/model"}'),
+        )
+        outer.__context__ = inner
+        inner.__context__ = duplicate
+        try:
+            with patch(
+                "harness.safety.openrouter_agent.urlopen",
+                side_effect=outer,
+            ) as urlopen_mock:
+                with self.assertRaises(RuntimeDriftError) as context:
+                    adapter._chat(chat_request, [], 10.0)
+            self.assertEqual(urlopen_mock.call_count, 1)
+            self.assertEqual(
+                context.exception.offending_identity, "first/model"
+            )
+            self.assertEqual(
+                context.exception.model_identities,
+                ["first/model", "second/model"],
+            )
+        finally:
+            outer.close()
+            inner.close()
+            duplicate.close()
+
+    def test_chat_top_level_array_with_wrong_model_is_provider_error_not_drift(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+        body = b'[{"model":"other/model"}]'
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_RawResponse(body),
+        ) as urlopen_mock:
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertNotIsInstance(context.exception, RuntimeDriftError)
+        self.assertIn("invalid chat response", str(context.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

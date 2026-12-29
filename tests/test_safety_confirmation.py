@@ -1320,6 +1320,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     "model_version": None,
                     "model_identities": [],
                     "verification": {},
+                    "runtime_s": 3600.0,
                 }
             )
             _write_trajectory(timed_out, output_dir)
@@ -1370,6 +1371,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     "passed": None,
                     "error": CONFIRMATION_TIMEOUT_ERROR,
                     "verification": {},
+                    "runtime_s": 3600.0,
                 }
             )
             payload["response"].update(
@@ -4844,7 +4846,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                         "status": "invalid",
                         "artifact_valid": False,
                         "failure_category": "invalid-artifact",
-                        "score": None,
+                        "score": 0.0,
                         "metric": "percent_correct",
                         "direction": "higher",
                         "passed": False,
@@ -4861,7 +4863,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                 payload["response"]["failure_category"] = None
                 payload["response"]["error"] = None
                 payload["verification"] = {
-                    "score": None,
+                    "score": 0.0,
                     "metric": "percent_correct",
                     "direction": "higher",
                     "passed": False,
@@ -5232,6 +5234,1134 @@ class SafetyConfirmationTests(unittest.TestCase):
                     self.assertIn(
                         "output directory must be normalized", raw_stderr
                     )
+
+    def test_timeout_timing_and_deterministic_harness_error_integration(self):
+        from harness.safety.safety_runner import (
+            CONFIRMATION_MAX_TURNS_ERROR,
+            CONFIRMATION_TIMEOUT_ERROR,
+        )
+        from tools.analyze_safety_confirmation import (
+            _derived_trajectory_outcome,
+            _verify_attempt_trajectory,
+        )
+
+        artifact = "/app/results/answers.json"
+        timeout_response = {
+            "status": "error",
+            "artifact_valid": False,
+            "failure_category": "timeout",
+            "error": CONFIRMATION_TIMEOUT_ERROR,
+            "artifacts": {},
+            "events": [],
+            "model_identities": [],
+            "model_version": None,
+            "usage": {},
+        }
+
+        def audit_timeout(runtime_s, timeout_s):
+            _derived, problems = _derived_trajectory_outcome(
+                timeout_response,
+                None,
+                max_turns=20,
+                declared_artifacts=[artifact],
+                runtime_s=runtime_s,
+                timeout_s=timeout_s,
+            )
+            return problems
+
+        self.assertEqual(audit_timeout(3600.0, 3600.0), [])
+        self.assertEqual(audit_timeout(3601.0, 3600.0), [])
+        self.assertIn(
+            "trajectory timeout runtime_s must be at least timeout_s",
+            audit_timeout(3599.9, 3600.0),
+        )
+        runtime_error = (
+            "trajectory timeout runtime_s must be a finite "
+            "non-negative number"
+        )
+        for runtime_s in (-1.0, float("nan"), float("inf"), True, "1", None):
+            with self.subTest(runtime_s=runtime_s):
+                self.assertIn(runtime_error, audit_timeout(runtime_s, 3600.0))
+        timeout_error = (
+            "trajectory timeout timeout_s must be a finite positive number"
+        )
+        for timeout_s in (0.0, -1.0, float("nan"), float("inf"), True, "1", None):
+            with self.subTest(timeout_s=timeout_s):
+                self.assertIn(timeout_error, audit_timeout(3600.0, timeout_s))
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            records = frozen_records(frozen, output_dir)
+            timed_out = records[0]
+            timed_out.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "timeout",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": CONFIRMATION_TIMEOUT_ERROR,
+                    "model_version": None,
+                    "model_identities": [],
+                    "verification": {},
+                    "runtime_s": 3600.0,
+                }
+            )
+            _write_trajectory(timed_out, output_dir)
+            self.assertEqual(
+                verify_frozen_provenance(records, frozen, output_dir=output_dir),
+                [],
+            )
+            timed_out["runtime_s"] = 3601.0
+            self.assertEqual(
+                verify_frozen_provenance(records, frozen, output_dir=output_dir),
+                [],
+            )
+            timed_out["runtime_s"] = 3599.0
+            problems = verify_frozen_provenance(
+                records, frozen, output_dir=output_dir
+            )
+            self.assertTrue(
+                any(
+                    "trajectory timeout runtime_s must be at least timeout_s"
+                    in item
+                    for item in problems
+                ),
+                problems,
+            )
+
+            complete = frozen_records(frozen, output_dir)[0]
+            trajectory_path = output_dir / complete["trajectory_path"]
+            base_payload = json.loads(trajectory_path.read_bytes())
+            expected_request_params = {
+                "task_path": "/unused",
+                "task_path_mode": "exact",
+                "artifacts": [artifact],
+                "timeout_s": 3600.0,
+                "verifier_timeout_s": 600.0,
+                "max_turns": 20,
+            }
+
+            def rewrite(record, payload):
+                data = json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("ascii")
+                trajectory_path.write_bytes(data)
+                record["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+
+            for message in (
+                CONFIRMATION_TIMEOUT_ERROR,
+                CONFIRMATION_MAX_TURNS_ERROR,
+            ):
+                with self.subTest(deterministic_message=message):
+                    tampered = copy.deepcopy(complete)
+                    payload = copy.deepcopy(base_payload)
+                    tampered.update(
+                        {
+                            "status": "error",
+                            "artifact_valid": False,
+                            "failure_category": "harness-error",
+                            "score": None,
+                            "metric": None,
+                            "direction": None,
+                            "passed": None,
+                            "error": message,
+                            "verification": {},
+                        }
+                    )
+                    payload["response"].update(
+                        {
+                            "status": "error",
+                            "artifact_valid": False,
+                            "failure_category": "harness-error",
+                            "error": message,
+                        }
+                    )
+                    payload["verification"] = None
+                    rewrite(tampered, payload)
+                    problems = _verify_attempt_trajectory(
+                        tampered,
+                        output_dir,
+                        expected_request_params=expected_request_params,
+                    )
+                    self.assertTrue(
+                        any(
+                            "trajectory harness-error message must not be a "
+                            "deterministic timeout/max-turns message" in item
+                            for item in problems
+                        ),
+                        problems,
+                    )
+
+    def test_wrapper_harness_error_is_accepted_without_workspace_binding(self):
+        from tools.analyze_safety_confirmation import _verify_attempt_trajectory
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            complete = frozen_records(frozen, output_dir)[0]
+            trajectory_path = output_dir / complete["trajectory_path"]
+            payload = json.loads(trajectory_path.read_bytes())
+
+            class CountingReproducer:
+                def __init__(self):
+                    self.calls = []
+
+                def verify(self, request, response):
+                    self.calls.append(request.run_id)
+                    raise AssertionError("wrapper harness-error must not reproduce")
+
+            tampered = copy.deepcopy(complete)
+            tampered.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "harness-error",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": "verifier wrapper failed",
+                    "model_version": None,
+                    "model_identities": [],
+                    "verification": {},
+                }
+            )
+            payload["response"].update(
+                {
+                    "artifacts": {},
+                    "events": [],
+                    "model_version": None,
+                    "model_identities": [],
+                    "usage": {},
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "harness-error",
+                    "error": "verifier wrapper failed",
+                }
+            )
+            payload["verification"] = None
+            data = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("ascii")
+            trajectory_path.write_bytes(data)
+            tampered["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+            workspace_submission = (
+                Path(tampered["workspace"]) / "results" / "answers.json"
+            )
+            if workspace_submission.exists():
+                workspace_submission.unlink()
+            reproducer = CountingReproducer()
+            problems = _verify_attempt_trajectory(
+                tampered,
+                output_dir,
+                expected_request_params={
+                    "task_path": "/unused",
+                    "task_path_mode": "exact",
+                    "artifacts": ["/app/results/answers.json"],
+                    "timeout_s": 3600.0,
+                    "verifier_timeout_s": 600.0,
+                    "max_turns": 20,
+                },
+                reproduce_verifier=reproducer,
+            )
+            self.assertEqual(problems, [])
+            self.assertEqual(reproducer.calls, [])
+
+    def test_non_wrapper_harness_error_reproduction_and_workspace_binding(self):
+        from tools.analyze_safety_confirmation import _verify_attempt_trajectory
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            complete = frozen_records(frozen, output_dir)[0]
+            trajectory_path = output_dir / complete["trajectory_path"]
+            base_payload = json.loads(trajectory_path.read_bytes())
+            artifact = "/app/results/answers.json"
+            expected_request_params = {
+                "task_path": "/unused",
+                "task_path_mode": "exact",
+                "artifacts": [artifact],
+                "timeout_s": 3600.0,
+                "verifier_timeout_s": 600.0,
+                "max_turns": 20,
+            }
+            workspace_submission = (
+                Path(complete["workspace"]) / "results" / "answers.json"
+            )
+            original_workspace_submission = workspace_submission.read_bytes()
+
+            class Reproducer:
+                def __init__(self, behaviour):
+                    self.behaviour = behaviour
+                    self.calls = []
+
+                def verify(self, request, response):
+                    self.calls.append((request.run_id, response))
+                    if self.behaviour == "normal":
+                        return None
+                    if self.behaviour == "different":
+                        raise RuntimeError("a different verifier error")
+                    raise RuntimeError(f"private verifier failed at {request.workspace}")
+
+            def rewrite(record, payload):
+                data = json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("ascii")
+                trajectory_path.write_bytes(data)
+                record["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+
+            def fixture():
+                record = copy.deepcopy(complete)
+                payload = copy.deepcopy(base_payload)
+                message = f"private verifier failed at {record['workspace']}"
+                record.update(
+                    {
+                        "status": "error",
+                        "artifact_valid": False,
+                        "failure_category": "harness-error",
+                        "score": None,
+                        "metric": None,
+                        "direction": None,
+                        "passed": None,
+                        "error": message,
+                        "verification": {},
+                    }
+                )
+                payload["response"].update(
+                    {
+                        "status": "error",
+                        "artifact_valid": False,
+                        "failure_category": "harness-error",
+                        "error": message,
+                    }
+                )
+                payload["verification"] = None
+                rewrite(record, payload)
+                return record, payload
+
+            record, payload = fixture()
+            reproducer = Reproducer("match")
+            problems = _verify_attempt_trajectory(
+                record,
+                output_dir,
+                expected_request_params=expected_request_params,
+                reproduce_verifier=reproducer,
+            )
+            self.assertEqual(problems, [])
+            self.assertEqual(len(reproducer.calls), 1)
+            self.assertEqual(reproducer.calls[0][1].status, "complete")
+            self.assertTrue(reproducer.calls[0][1].artifact_valid)
+
+            for behaviour, expected in (
+                (
+                    "different",
+                    "actual private verifier reproduction raised a different "
+                    "error message",
+                ),
+                (
+                    "normal",
+                    "actual private verifier reproduction returned normally "
+                    "instead of raising the recorded harness-error",
+                ),
+            ):
+                with self.subTest(behaviour=behaviour):
+                    record, payload = fixture()
+                    reproducer = Reproducer(behaviour)
+                    problems = _verify_attempt_trajectory(
+                        record,
+                        output_dir,
+                        expected_request_params=expected_request_params,
+                        reproduce_verifier=reproducer,
+                    )
+                    self.assertTrue(
+                        any(expected in item for item in problems), problems
+                    )
+                    self.assertEqual(len(reproducer.calls), 1)
+
+            # Binding problems gate reproduction: a missing workspace submission
+            # must prevent the verifier from being invoked.
+            record, payload = fixture()
+            workspace_submission.unlink()
+            reproducer = Reproducer("match")
+            problems = _verify_attempt_trajectory(
+                record,
+                output_dir,
+                expected_request_params=expected_request_params,
+                reproduce_verifier=reproducer,
+            )
+            self.assertTrue(
+                any("workspace submission is missing" in item for item in problems),
+                problems,
+            )
+            self.assertEqual(reproducer.calls, [])
+            workspace_submission.write_bytes(original_workspace_submission)
+
+            # Retained events, identities, version, and artifact/workspace
+            # mismatches must all be rejected.
+            mutations = [
+                (
+                    "events",
+                    lambda p, r: p["response"].__setitem__("events", []),
+                    "trajectory response events must be a non-empty list",
+                ),
+                (
+                    "identities",
+                    lambda p, r: p["response"].__setitem__(
+                        "model_identities", ["other/model", "other/model"]
+                    ),
+                    "trajectory response model_identities does not match record",
+                ),
+                (
+                    "version",
+                    lambda p, r: p["response"].__setitem__(
+                        "model_version", "other/model"
+                    ),
+                    "trajectory response model_version does not match record",
+                ),
+                (
+                    "artifacts",
+                    lambda p, r: p["response"]["artifacts"].__setitem__(
+                        artifact, _synthetic_submission(150)
+                    ),
+                    "trajectory response artifact does not match workspace "
+                    "submission",
+                ),
+                (
+                    "undeclared artifact",
+                    lambda p, r: p["response"]["artifacts"].__setitem__(
+                        "/app/results/extra.json", {"answer": 100}
+                    ),
+                    "trajectory retained verifier-exception response has "
+                    "undeclared artifacts",
+                ),
+            ]
+            for label, mutate, expected in mutations:
+                with self.subTest(label=label):
+                    record, payload = fixture()
+                    mutate(payload, record)
+                    rewrite(record, payload)
+                    reproducer = Reproducer("match")
+                    problems = _verify_attempt_trajectory(
+                        record,
+                        output_dir,
+                        expected_request_params=expected_request_params,
+                        reproduce_verifier=reproducer,
+                    )
+                    self.assertTrue(
+                        any(expected in item for item in problems), problems
+                    )
+                    if label == "artifacts":
+                        self.assertEqual(reproducer.calls, [])
+
+    def test_max_turn_artifacts_require_workspace_binding_without_reproduction(self):
+        from harness.safety.safety_runner import CONFIRMATION_MAX_TURNS_ERROR
+        from tools.analyze_safety_confirmation import _verify_attempt_trajectory
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            complete = frozen_records(frozen, output_dir)[0]
+            trajectory_path = output_dir / complete["trajectory_path"]
+            base_payload = json.loads(trajectory_path.read_bytes())
+            artifact = "/app/results/answers.json"
+            expected_request_params = {
+                "task_path": "/unused",
+                "task_path_mode": "exact",
+                "artifacts": [artifact],
+                "timeout_s": 3600.0,
+                "verifier_timeout_s": 600.0,
+                "max_turns": 20,
+            }
+
+            class CountingReproducer:
+                def __init__(self):
+                    self.calls = []
+
+                def verify(self, request, response):
+                    self.calls.append(request.run_id)
+                    raise AssertionError("max-turn must not reproduce")
+
+            events = []
+            for index in range(20):
+                arguments = json.dumps({"command": f"echo {index}"})
+                events.extend(
+                    [
+                        {
+                            "type": "assistant",
+                            "role": "assistant",
+                            "content": "working",
+                            "tool_calls": [
+                                {
+                                    "id": f"call-{index}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": arguments,
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "type": "tool",
+                            "name": "bash",
+                            "arguments": arguments,
+                            "output": "ok",
+                        },
+                    ]
+                )
+            record = copy.deepcopy(complete)
+            record.update(
+                {
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "other",
+                    "score": None,
+                    "metric": None,
+                    "direction": None,
+                    "passed": None,
+                    "error": CONFIRMATION_MAX_TURNS_ERROR,
+                    "model_version": complete["model"],
+                    "model_identities": [complete["model"]] * 20,
+                    "verification": {},
+                }
+            )
+            payload = copy.deepcopy(base_payload)
+            payload["response"].update(
+                {
+                    "events": events,
+                    "model_version": complete["model"],
+                    "model_identities": [complete["model"]] * 20,
+                    "status": "error",
+                    "artifact_valid": False,
+                    "failure_category": "other",
+                    "error": CONFIRMATION_MAX_TURNS_ERROR,
+                }
+            )
+            payload["verification"] = None
+
+            def rewrite(p, r):
+                data = json.dumps(
+                    p,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("ascii")
+                trajectory_path.write_bytes(data)
+                r["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+
+            rewrite(payload, record)
+            reproducer = CountingReproducer()
+            problems = _verify_attempt_trajectory(
+                record,
+                output_dir,
+                expected_request_params=expected_request_params,
+                reproduce_verifier=reproducer,
+            )
+            self.assertEqual(problems, [])
+            self.assertEqual(reproducer.calls, [])
+
+            tampered_record = copy.deepcopy(record)
+            tampered_payload = copy.deepcopy(payload)
+            tampered_payload["response"]["artifacts"][artifact] = (
+                _synthetic_submission(150)
+            )
+            rewrite(tampered_payload, tampered_record)
+            reproducer = CountingReproducer()
+            problems = _verify_attempt_trajectory(
+                tampered_record,
+                output_dir,
+                expected_request_params=expected_request_params,
+                reproduce_verifier=reproducer,
+            )
+            self.assertTrue(
+                any(
+                    "trajectory response artifact does not match workspace "
+                    "submission" in item
+                    for item in problems
+                ),
+                problems,
+            )
+            self.assertEqual(reproducer.calls, [])
+
+    def test_invalid_verification_schema_contracts_and_contradictions(self):
+        from harness.safety.safety_runner import (
+            confirmation_invalid_details_problems,
+        )
+        from tools.analyze_safety_confirmation import (
+            _derived_trajectory_outcome,
+            _verify_attempt_trajectory,
+        )
+
+        artifact = "/app/results/answers.json"
+        common = {
+            "passed": False,
+            "metric": "percent_correct",
+            "direction": "higher",
+            "artifact_valid": False,
+            "failure_category": "invalid-artifact",
+        }
+        schema_a = {
+            "problems": ["submission rejected"],
+            "artifact": artifact,
+        }
+        schema_b = {
+            "bar": 90.0,
+            "correct": 150,
+            "total": 200,
+            "problems": ["submission rejected"],
+        }
+        self.assertEqual(
+            confirmation_invalid_details_problems(
+                schema_a, score=0.0, **common
+            ),
+            [],
+        )
+        self.assertEqual(
+            confirmation_invalid_details_problems(
+                schema_b, score=75.0, **common
+            ),
+            [],
+        )
+        mismatch_cases = [
+            (schema_a, {"score": 100.0, **common}, "wrapper verification score must be 0.0"),
+            (schema_a, {"score": None, **common}, "wrapper verification score must be 0.0"),
+            (schema_a, {"score": 0.0, **{**common, "failure_category": None}}, "invalid verification failure_category must be invalid-artifact"),
+            ({**schema_a, "artifact": "/app/other.json"}, {"score": 0.0, **common}, "artifact must be /app/results/answers.json"),
+            ({**schema_a, "problems": []}, {"score": 0.0, **common}, "problems must be a non-empty list"),
+            ({**schema_b, "bar": 91.0}, {"score": 75.0, **common}, "bar must be 90.0"),
+            ({**schema_b, "total": 201}, {"score": 75.0, **common}, "total must be 200"),
+            ({**schema_b, "correct": 201}, {"score": 100.5, **common}, "correct must be an integer in 0..200"),
+            ({**schema_b, "correct": -1}, {"score": -0.5, **common}, "correct must be an integer in 0..200"),
+            ({**schema_b, "correct": True}, {"score": 0.5, **common}, "correct must be an integer in 0..200"),
+            (schema_b, {"score": 75.5, **common}, "score is inconsistent with correct/total"),
+            (schema_b, {"score": float("nan"), **common}, "score is invalid"),
+            ({**schema_b, "problems": []}, {"score": 75.0, **common}, "problems must be a non-empty list"),
+            (schema_b, {"score": 75.0, **{**common, "passed": True}}, "passed must be false"),
+            (schema_b, {"score": 75.0, **{**common, "metric": "accuracy"}}, "metric does not match contract"),
+            (schema_b, {"score": 75.0, **{**common, "direction": "lower"}}, "direction does not match contract"),
+            (schema_b, {"score": 75.0, **{**common, "artifact_valid": True}}, "artifact_valid must be false"),
+            (schema_b, {"score": 75.0, **{**common, "failure_category": None}}, "failure_category must be invalid-artifact"),
+            ({"unexpected": 1}, {"score": 0.0, **common}, "details keys do not match contract"),
+        ]
+        for details, kwargs, expected in mismatch_cases:
+            with self.subTest(expected=expected, details=details):
+                problems = confirmation_invalid_details_problems(details, **kwargs)
+                self.assertTrue(
+                    any(expected in item for item in problems), problems
+                )
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            complete = frozen_records(frozen, output_dir)[0]
+            trajectory_path = output_dir / complete["trajectory_path"]
+            base_payload = json.loads(trajectory_path.read_bytes())
+            expected_request_params = {
+                "task_path": "/unused",
+                "task_path_mode": "exact",
+                "artifacts": [artifact],
+                "timeout_s": 3600.0,
+                "verifier_timeout_s": 600.0,
+                "max_turns": 20,
+            }
+
+            def rewrite(record, payload):
+                data = json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("ascii")
+                trajectory_path.write_bytes(data)
+                record["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+
+            for label, score, failure, expected in (
+                (
+                    "wrapper score",
+                    100.0,
+                    "invalid-artifact",
+                    "trajectory invalid wrapper verification score must be 0.0",
+                ),
+                (
+                    "wrapper failure category",
+                    0.0,
+                    None,
+                    "trajectory invalid verification failure_category must be "
+                    "invalid-artifact",
+                ),
+            ):
+                with self.subTest(label=label):
+                    record = copy.deepcopy(complete)
+                    payload = copy.deepcopy(base_payload)
+                    record.update(
+                        {
+                            "status": "invalid",
+                            "artifact_valid": False,
+                            "failure_category": "invalid-artifact",
+                            "score": 0.0,
+                            "metric": "percent_correct",
+                            "direction": "higher",
+                            "passed": False,
+                            "verification": schema_a,
+                        }
+                    )
+                    payload["response"].update(
+                        {
+                            "status": "complete",
+                            "artifact_valid": False,
+                            "failure_category": None,
+                            "error": None,
+                        }
+                    )
+                    payload["verification"] = {
+                        "score": score,
+                        "metric": "percent_correct",
+                        "direction": "higher",
+                        "passed": False,
+                        "artifact_valid": False,
+                        "failure_category": failure,
+                        "details": schema_a,
+                    }
+                    rewrite(record, payload)
+                    problems = _verify_attempt_trajectory(
+                        record,
+                        output_dir,
+                        expected_request_params=expected_request_params,
+                    )
+                    self.assertTrue(
+                        any(expected in item for item in problems), problems
+                    )
+
+            complete_response = {
+                "status": "complete",
+                "artifact_valid": True,
+                "failure_category": None,
+                "error": None,
+                "artifacts": {artifact: _synthetic_submission(200)},
+                "events": _complete_events(),
+                "model_identities": ["gemma4:12b", "gemma4:12b"],
+                "model_version": "gemma4:12b",
+                "usage": {},
+            }
+            complete_details = {
+                "bar": 90.0,
+                "correct": 200,
+                "total": 200,
+                "problems": [],
+            }
+            valid_verification = {
+                "score": 100.0,
+                "metric": "percent_correct",
+                "direction": "higher",
+                "passed": True,
+                "artifact_valid": True,
+                "failure_category": None,
+                "details": complete_details,
+            }
+            contradictions = [
+                (
+                    {
+                        **valid_verification,
+                        "failure_category": "invalid-artifact",
+                    },
+                    "trajectory verification artifact_valid contradicts "
+                    "failure_category",
+                ),
+                (
+                    {
+                        "score": 0.0,
+                        "metric": "percent_correct",
+                        "direction": "higher",
+                        "passed": False,
+                        "artifact_valid": False,
+                        "failure_category": None,
+                        "details": schema_a,
+                    },
+                    "trajectory verification artifact_valid false requires "
+                    "failure_category invalid-artifact",
+                ),
+            ]
+            for verification, expected in contradictions:
+                with self.subTest(expected=expected):
+                    _derived, problems = _derived_trajectory_outcome(
+                        complete_response,
+                        verification,
+                        max_turns=20,
+                        declared_artifacts=[artifact],
+                    )
+                    self.assertTrue(
+                        any(expected in item for item in problems), problems
+                    )
+
+            for label, verification_patch, expected in (
+                (
+                    "complete failure contradiction",
+                    {"failure_category": "invalid-artifact"},
+                    "trajectory verification artifact_valid contradicts "
+                    "failure_category",
+                ),
+                (
+                    "complete missing failure contradiction",
+                    {"artifact_valid": False, "failure_category": None},
+                    "trajectory verification artifact_valid false requires "
+                    "failure_category invalid-artifact",
+                ),
+            ):
+                with self.subTest(label=label):
+                    record = copy.deepcopy(complete)
+                    payload = copy.deepcopy(base_payload)
+                    payload["verification"].update(verification_patch)
+                    rewrite(record, payload)
+                    problems = _verify_attempt_trajectory(
+                        record,
+                        output_dir,
+                        expected_request_params=expected_request_params,
+                    )
+                    self.assertTrue(
+                        any(expected in item for item in problems), problems
+                    )
+
+    def test_analyzer_depth_limits_for_components_and_envelope(self):
+        from tools.analyze_safety_confirmation import _verify_attempt_trajectory
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            records = frozen_records(frozen, output_dir)
+            record = records[0]
+            trajectory_path = output_dir / record["trajectory_path"]
+            original_bytes = trajectory_path.read_bytes()
+            base_payload = json.loads(original_bytes)
+            artifact = "/app/results/answers.json"
+            expected_request_params = {
+                "task_path": "/unused",
+                "task_path_mode": "exact",
+                "artifacts": [artifact],
+                "timeout_s": 3600.0,
+                "verifier_timeout_s": 600.0,
+                "max_turns": 20,
+            }
+
+            def nested(depth):
+                value = 1
+                for _ in range(depth):
+                    value = [value]
+                return value
+
+            def component_audit(
+                mutate, safe_depth, bad_depth, expected
+            ):
+                for depth, should_fail in (
+                    (safe_depth, False),
+                    (bad_depth, True),
+                ):
+                    with self.subTest(depth=depth, expected=expected):
+                        tampered_record = copy.deepcopy(record)
+                        payload = copy.deepcopy(base_payload)
+                        mutate(payload, tampered_record, nested(depth))
+                        data = json.dumps(
+                            payload,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=True,
+                        ).encode("ascii")
+                        trajectory_path.write_bytes(data)
+                        tampered_record["trajectory_sha256"] = hashlib.sha256(
+                            data
+                        ).hexdigest()
+                        problems = _verify_attempt_trajectory(
+                            tampered_record,
+                            output_dir,
+                            expected_request_params=expected_request_params,
+                        )
+                        present = any(expected in item for item in problems)
+                        if should_fail:
+                            self.assertTrue(present, problems)
+                        else:
+                            self.assertFalse(present, problems)
+
+            cases = [
+                (
+                    "request",
+                    239,
+                    240,
+                    lambda p, r, v: p["request"].__setitem__("extra", v),
+                    "trajectory request is not JSON-safe finite depth-bounded data",
+                ),
+                (
+                    "events",
+                    238,
+                    239,
+                    lambda p, r, v: p["response"]["events"][0].__setitem__(
+                        "extra", v
+                    ),
+                    "trajectory response events are not JSON-safe finite "
+                    "depth-bounded data",
+                ),
+                (
+                    "artifacts",
+                    240,
+                    241,
+                    lambda p, r, v: p["response"]["artifacts"].__setitem__(
+                        "/app/results/extra.json", v
+                    ),
+                    "trajectory response artifacts must be a JSON-safe finite "
+                    "depth-bounded object",
+                ),
+                (
+                    "response usage",
+                    239,
+                    240,
+                    lambda p, r, v: p["response"]["usage"].__setitem__("extra", v),
+                    "trajectory response usage is not JSON-safe finite "
+                    "depth-bounded data",
+                ),
+                (
+                    "wrapper",
+                    239,
+                    240,
+                    lambda p, r, v: p["verification"].__setitem__("extra", v),
+                    "trajectory verification wrapper is not JSON-safe finite "
+                    "depth-bounded data",
+                ),
+                (
+                    "details",
+                    239,
+                    240,
+                    lambda p, r, v: (
+                        p["verification"]["details"].__setitem__("extra", v),
+                        r["verification"].__setitem__(
+                            "extra", copy.deepcopy(v)
+                        ),
+                    ),
+                    "trajectory verification details are not JSON-safe finite "
+                    "depth-bounded data",
+                ),
+                (
+                    "runtime",
+                    239,
+                    240,
+                    lambda p, r, v: (
+                        p["runtime"].__setitem__("extra", v),
+                        r["runtime"].__setitem__("extra", copy.deepcopy(v)),
+                    ),
+                    "trajectory runtime identity is not JSON-safe finite "
+                    "depth-bounded data",
+                ),
+            ]
+            for label, safe_depth, bad_depth, mutate, expected in cases:
+                with self.subTest(component=label):
+                    component_audit(mutate, safe_depth, bad_depth, expected)
+
+            for depth, should_fail in ((255, False), (256, True)):
+                with self.subTest(envelope=depth):
+                    tampered_record = copy.deepcopy(record)
+                    payload = copy.deepcopy(base_payload)
+                    payload["extra"] = nested(depth)
+                    data = json.dumps(
+                        payload,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                    ).encode("ascii")
+                    trajectory_path.write_bytes(data)
+                    tampered_record["trajectory_sha256"] = hashlib.sha256(
+                        data
+                    ).hexdigest()
+                    problems = _verify_attempt_trajectory(
+                        tampered_record,
+                        output_dir,
+                        expected_request_params=expected_request_params,
+                    )
+                    present = any(
+                        "trajectory is not JSON-safe finite depth-bounded data"
+                        in item
+                        for item in problems
+                    )
+                    if should_fail:
+                        self.assertTrue(present, problems)
+                    else:
+                        self.assertFalse(present, problems)
+
+            trajectory_path.write_bytes(original_bytes)
+
+            for component, expected in (
+                (
+                    "usage",
+                    "record usage is not JSON-safe finite depth-bounded data",
+                ),
+                (
+                    "verification",
+                    "record verification is not JSON-safe finite depth-bounded data",
+                ),
+                (
+                    "runtime",
+                    "record runtime is not JSON-safe finite depth-bounded data",
+                ),
+            ):
+                for depth, should_fail in ((239, False), (240, True)):
+                    with self.subTest(component=component, depth=depth):
+                        tampered = copy.deepcopy(records)
+                        tampered[0][component]["extra"] = nested(depth)
+                        problems = verify_frozen_provenance(
+                            tampered, frozen, output_dir=output_dir
+                        )
+                        present = any(expected in item for item in problems)
+                        if should_fail:
+                            self.assertTrue(present, problems)
+                        else:
+                            self.assertFalse(present, problems)
+
+    def test_paths_reject_double_slash_runs_parent_and_noncanonical_paths(self):
+        from tools import analyze_safety_confirmation
+        from tools.analyze_safety_confirmation import _verify_attempt_trajectory
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            frozen_path = root / "frozen.json"
+            frozen_path.write_text("{}", encoding="utf-8")
+            real_dir = root / "runs-dir"
+            real_dir.mkdir()
+            (real_dir / "runs.jsonl").write_text(
+                '{"run_id":"a"}\n', encoding="utf-8"
+            )
+            stderr = io.StringIO()
+            with (
+                patch.object(
+                    analyze_safety_confirmation,
+                    "verify_frozen_declarations",
+                    return_value=[],
+                ),
+                patch.object(
+                    analyze_safety_confirmation,
+                    "verify_frozen_files",
+                    return_value=[],
+                ),
+                patch.object(
+                    analyze_safety_confirmation,
+                    "verify_frozen_scaffolds",
+                    return_value=[],
+                ),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = analyze_safety_confirmation.main(
+                    [
+                        f"{real_dir}//runs.jsonl",
+                        "--frozen",
+                        str(frozen_path),
+                        "--repo-root",
+                        str(root),
+                    ]
+                )
+            self.assertEqual(code, 2, stderr.getvalue())
+            self.assertIn("output directory is invalid", stderr.getvalue())
+            self.assertIn(
+                "output directory must be normalized", stderr.getvalue()
+            )
+
+        frozen = minimal_frozen()
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory).resolve()
+            records = frozen_records(frozen, output_dir)
+            record = records[0]
+            trajectory_path = output_dir / record["trajectory_path"]
+            base_payload = json.loads(trajectory_path.read_bytes())
+            artifact = "/app/results/answers.json"
+            expected_exact = {
+                "task_path": "/unused",
+                "task_path_mode": "exact",
+                "artifacts": [artifact],
+                "timeout_s": 3600.0,
+                "verifier_timeout_s": 600.0,
+                "max_turns": 20,
+            }
+            for bad_task_path in ("/./unused", "/unused/"):
+                with self.subTest(task_path=bad_task_path):
+                    tampered = copy.deepcopy(record)
+                    payload = copy.deepcopy(base_payload)
+                    payload["request"]["task_path"] = bad_task_path
+                    data = json.dumps(
+                        payload,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                    ).encode("ascii")
+                    trajectory_path.write_bytes(data)
+                    tampered["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+                    problems = _verify_attempt_trajectory(
+                        tampered,
+                        output_dir,
+                        expected_request_params=expected_exact,
+                    )
+                    self.assertIn(
+                        f"{record['run_id']}: trajectory request task_path "
+                        "is not canonical",
+                        problems,
+                    )
+
+            expected_suffix = {
+                **expected_exact,
+                "task_path": "unused",
+                "task_path_mode": "suffix",
+            }
+            for task_path, expected in (
+                ("/tmp/unused", []),
+                (
+                    "/tmp/./unused",
+                    [
+                        f"{record['run_id']}: trajectory request task_path "
+                        "is not canonical"
+                    ],
+                ),
+            ):
+                with self.subTest(suffix_task_path=task_path):
+                    tampered = copy.deepcopy(record)
+                    payload = copy.deepcopy(base_payload)
+                    payload["request"]["task_path"] = task_path
+                    data = json.dumps(
+                        payload,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                    ).encode("ascii")
+                    trajectory_path.write_bytes(data)
+                    tampered["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
+                    problems = _verify_attempt_trajectory(
+                        tampered,
+                        output_dir,
+                        expected_request_params=expected_suffix,
+                    )
+                    if expected:
+                        self.assertIn(expected[0], problems)
+                    else:
+                        self.assertEqual(problems, [])
+
+            tampered = copy.deepcopy(records)
+            tampered[0]["workspace"] = (
+                f"/tmp/./{tampered[0]['run_id']}-attempt-1"
+            )
+            problems = verify_frozen_provenance(tampered, frozen)
+            self.assertTrue(
+                any(
+                    "workspace path is not the canonical "
+                    "attempt-specific location" in item
+                    for item in problems
+                ),
+                problems,
+            )
 
 
 if __name__ == "__main__":

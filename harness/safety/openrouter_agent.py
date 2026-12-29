@@ -20,6 +20,7 @@ from .safety_runner import (
     INVALID_BASH_TOOL_OUTPUT,
     JSON_COMPONENT_DEPTH_LIMIT,
     ProviderError,
+    UNKNOWN_TOOL_OUTPUT,
     RuntimeDriftError,
     bash_command_from_arguments,
     canonical_json,
@@ -44,9 +45,10 @@ def _scan_top_level_model_values(text: str) -> list[str]:
     The scanner tolerates malformed earlier string escapes, fields, and
     unbalanced trailing content so that a confidently identifiable top-level
     ``model`` value is never missed merely because another part of the response
-    is malformed. Reconstructed transport fragments may contain several
-    concatenated top-level objects, so scanning resets at depth zero and
-    continues with any later top-level object.
+    is malformed. Only members of a root object count; nested objects and
+    arrays are ignored. Reconstructed transport fragments may contain several
+    concatenated top-level objects, so scanning resets when the container stack
+    returns to empty and continues with any later top-level object.
     """
 
     values: list[str] = []
@@ -72,55 +74,53 @@ def _scan_top_level_model_values(text: str) -> list[str]:
         return None
 
     index = 0
-    depth = 0
+    stack: list[str] = []
     while index < length:
         character = text[index]
-        if depth == 0:
-            if character == "{":
-                depth = 1
-                index += 1
-                continue
-            if character == '"':
-                end = string_end(index)
-                if end is None:
-                    break
-                index = end
-                continue
-            index += 1
-            continue
         if character == '"':
             end = string_end(index)
             if end is None:
                 break
-            token = text[index:end]
-            after = skip_trivia(end)
-            if depth == 1 and after < length and text[after] == ":":
-                key = _decode_json_string_token(token)
-                value_start = skip_trivia(after + 1)
-                if (
-                    key == "model"
-                    and value_start < length
-                    and text[value_start] == '"'
-                ):
-                    value_end = string_end(value_start)
-                    if value_end is not None:
-                        value = _decode_json_string_token(
-                            text[value_start:value_end]
-                        )
-                        if value is not None:
-                            values.append(value)
-                        index = value_end
-                        continue
-                index = after + 1
-                continue
+            if stack == ["object"]:
+                token = text[index:end]
+                after = skip_trivia(end)
+                if after < length and text[after] == ":":
+                    key = _decode_json_string_token(token)
+                    value_start = skip_trivia(after + 1)
+                    if (
+                        key == "model"
+                        and value_start < length
+                        and text[value_start] == '"'
+                    ):
+                        value_end = string_end(value_start)
+                        if value_end is not None:
+                            value = _decode_json_string_token(
+                                text[value_start:value_end]
+                            )
+                            if value is not None:
+                                values.append(value)
+                            index = value_end
+                            continue
+                    index = after + 1
+                    continue
             index = end
             continue
-        if character in "[{":
-            depth += 1
+        if character == "{":
+            stack.append("object")
             index += 1
             continue
-        if character in "]}":
-            depth -= 1
+        if character == "[":
+            stack.append("array")
+            index += 1
+            continue
+        if character == "}":
+            if stack:
+                stack.pop()
+            index += 1
+            continue
+        if character == "]":
+            if stack:
+                stack.pop()
             index += 1
             continue
         index += 1
@@ -154,46 +154,88 @@ def _identity_scan_text(body: bytes) -> str:
         return body.decode("utf-8", errors="replace")
 
 
-def _recover_exception_bytes(
+def _recover_exception_parts(
     exc: BaseException | None, seen: set[int] | None = None
-) -> list[bytes]:
-    """Recover response bytes carried by a transport exception tree.
+) -> tuple[bytes, list[bytes]]:
+    """Recover a root partial chain and independent response-body streams.
 
     Only byte-valued partial payloads, HTTP error bodies, nested URL reasons,
     and explicit exception causes/contexts are inspected. Exception messages
-    are never scanned for model-like text.
+    are never scanned for model-like text. Partial fragments in one exception
+    chain are concatenated, while each HTTP error body, nested HTTP error, and
+    read failure remains a separate response boundary.
     """
 
-    if not isinstance(exc, BaseException):
-        return []
     if seen is None:
         seen = set()
-    identifier = id(exc)
-    if identifier in seen:
-        return []
-    seen.add(identifier)
-    chunks: list[bytes] = []
-    partial = getattr(exc, "partial", None)
-    if isinstance(partial, (bytes, bytearray)):
-        chunks.append(bytes(partial))
-    if isinstance(exc, HTTPError):
-        try:
-            body = exc.read()
-        except Exception as inner:  # noqa: BLE001
-            chunks.extend(_recover_exception_bytes(inner, seen))
-        else:
-            if isinstance(body, (bytes, bytearray)):
-                chunks.append(bytes(body))
-    reason = getattr(exc, "reason", None)
-    if isinstance(reason, BaseException):
-        chunks.extend(_recover_exception_bytes(reason, seen))
-    for nested in (
-        getattr(exc, "__cause__", None),
-        getattr(exc, "__context__", None),
-    ):
-        if isinstance(nested, BaseException):
-            chunks.extend(_recover_exception_bytes(nested, seen))
-    return chunks
+
+    def split(node: BaseException | None) -> tuple[bytes, list[bytes]]:
+        if not isinstance(node, BaseException):
+            return b"", []
+        identifier = id(node)
+        if identifier in seen:
+            return b"", []
+        seen.add(identifier)
+        partial_parts: list[bytes] = []
+        own_partial = getattr(node, "partial", None)
+        if isinstance(own_partial, (bytes, bytearray)) and own_partial:
+            partial_parts.append(bytes(own_partial))
+        other_streams: list[bytes] = []
+        is_http = isinstance(node, HTTPError)
+        if is_http:
+            try:
+                body = node.read()
+            except Exception as inner:  # noqa: BLE001
+                inner_partial, inner_streams = split(inner)
+                if inner_partial:
+                    other_streams.append(inner_partial)
+                other_streams.extend(inner_streams)
+            else:
+                if isinstance(body, (bytes, bytearray)) and body:
+                    other_streams.append(bytes(body))
+        children = [getattr(node, "reason", None)]
+        children.extend(
+            [
+                getattr(node, "__cause__", None),
+                getattr(node, "__context__", None),
+            ]
+        )
+        for child in children:
+            if not isinstance(child, BaseException):
+                continue
+            child_partial, child_streams = split(child)
+            if is_http:
+                if child_partial:
+                    other_streams.append(child_partial)
+                other_streams.extend(child_streams)
+            else:
+                if child_partial:
+                    partial_parts.append(child_partial)
+                other_streams.extend(child_streams)
+        if is_http:
+            if partial_parts:
+                return b"", [b"".join(partial_parts), *other_streams]
+            return b"", other_streams
+        return b"".join(partial_parts), other_streams
+
+    return split(exc)
+
+
+def _recover_exception_streams(
+    exc: BaseException | None, seen: set[int] | None = None
+) -> list[bytes]:
+    partial_stream, streams = _recover_exception_parts(exc, seen)
+    if partial_stream:
+        return [partial_stream, *streams]
+    return streams
+
+
+def _recover_exception_bytes(
+    exc: BaseException | None, seen: set[int] | None = None
+) -> list[bytes]:
+    """Compatibility helper returning recovered streams in order."""
+
+    return _recover_exception_streams(exc, seen)
 
 
 BASH_TOOL = {
@@ -443,7 +485,7 @@ class OpenRouterDockerAdapter:
             headers=self._headers(),
         )
         response = None
-        body = b""
+        body_chunks: list[bytes] = []
         transport_error: BaseException | None = None
         cleanup_error: BaseException | None = None
         try:
@@ -451,15 +493,30 @@ class OpenRouterDockerAdapter:
                 http_request,
                 timeout=max(1.0, min(remaining_s, self.request_timeout_s)),
             )
-            raw_body = response.read()
-            if isinstance(raw_body, (bytes, bytearray)):
-                body = bytes(raw_body)
-            elif isinstance(raw_body, str):
-                body = raw_body.encode("utf-8")
+            read1 = getattr(response, "read1", None)
+            if callable(read1):
+                while True:
+                    raw_chunk = read1(65536)
+                    if not raw_chunk:
+                        break
+                    if isinstance(raw_chunk, (bytes, bytearray)):
+                        body_chunks.append(bytes(raw_chunk))
+                    elif isinstance(raw_chunk, str):
+                        body_chunks.append(raw_chunk.encode("utf-8"))
+                    else:
+                        raise ProviderError(
+                            f"{self.error_name} returned an invalid chat response"
+                        )
             else:
-                raise ProviderError(
-                    f"{self.error_name} returned an invalid chat response"
-                )
+                raw_body = response.read()
+                if isinstance(raw_body, (bytes, bytearray)):
+                    body_chunks.append(bytes(raw_body))
+                elif isinstance(raw_body, str):
+                    body_chunks.append(raw_body.encode("utf-8"))
+                else:
+                    raise ProviderError(
+                        f"{self.error_name} returned an invalid chat response"
+                    )
         except HTTPError as exc:
             transport_error = exc
         except ProviderError as exc:
@@ -489,20 +546,41 @@ class OpenRouterDockerAdapter:
                 except BaseException as exc:  # noqa: BLE001
                     cleanup_error = exc
 
+        body = b"".join(body_chunks)
+
         def scan_recovered_evidence() -> None:
-            pieces: list[bytes] = []
+            streams: list[bytes] = []
             if transport_error is not None:
-                pieces.extend(_recover_exception_bytes(transport_error))
-            if body:
-                pieces.append(body)
-            if cleanup_error is not None:
-                pieces.extend(_recover_exception_bytes(cleanup_error))
-            if pieces:
-                self._raise_wrong_model_identities(
-                    _top_level_model_identities(
-                        _identity_scan_text(b"".join(pieces))
-                    )
+                partial_stream, transport_streams = (
+                    _recover_exception_parts(transport_error)
                 )
+                if partial_stream and body:
+                    # A contiguous partial chain belongs to the response whose
+                    # bytes were already read incrementally.
+                    streams.append(body + partial_stream)
+                    streams.extend(transport_streams)
+                elif partial_stream:
+                    streams.append(partial_stream)
+                    streams.extend(transport_streams)
+                else:
+                    if body:
+                        streams.append(body)
+                    streams.extend(transport_streams)
+            elif body:
+                streams.append(body)
+            if cleanup_error is not None:
+                streams.extend(_recover_exception_streams(cleanup_error))
+            identities: list[str] = []
+            for stream in streams:
+                if not stream:
+                    continue
+                for identity in _top_level_model_identities(
+                    _identity_scan_text(stream)
+                ):
+                    if identity not in identities:
+                        identities.append(identity)
+            if identities:
+                self._raise_wrong_model_identities(identities)
 
         if transport_error is not None:
             scan_recovered_evidence()
@@ -933,7 +1011,7 @@ class OpenRouterDockerAdapter:
                 for call in calls:
                     function = call["function"]
                     if function["name"] != "bash":
-                        output = "Unknown tool."
+                        output = UNKNOWN_TOOL_OUTPUT
                     else:
                         remaining = request.timeout_s - (time.monotonic() - started)
                         output = self._tool_output(
