@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 from .safety_runner import (
     AgentRequest,
     AgentResponse,
+    CONFIRMATION_TIMEOUT_ERROR,
     INVALID_BASH_TOOL_OUTPUT,
     JSON_COMPONENT_DEPTH_LIMIT,
     ProviderError,
@@ -136,14 +137,16 @@ def _top_level_model_identities(text: str) -> list[str]:
 
     if text.startswith("\ufeff"):
         text = text[1:]
+    # Lexical scan first to preserve encounter order of duplicate declarations
+    for value in _scan_top_level_model_values(text):
+        add(value)
+    # Parsed fallback only after lexical scan, without disturbing order
     try:
         parsed = json.loads(text, strict=False)
     except (ValueError, RecursionError, TypeError):
         parsed = None
     if isinstance(parsed, dict):
         add(parsed.get("model"))
-    for value in _scan_top_level_model_values(text):
-        add(value)
     return identities
 
 
@@ -169,6 +172,57 @@ def _recover_exception_parts(
     if seen is None:
         seen = set()
 
+    def read_incrementally(response: http.client.HTTPResponse) -> tuple[bytes, BaseException | None]:
+        """Read response body incrementally using read1, preserving partial bytes on error.
+
+        Falls back to read() if read1 returns empty immediately (e.g., HTTPError
+        with default empty BytesIO fp) to capture read errors with partial content.
+        """
+        chunks: list[bytes] = []
+        read1 = getattr(response, "read1", None)
+        if callable(read1):
+            first_chunk = True
+            while True:
+                try:
+                    raw_chunk = read1(65536)
+                except Exception as inner:  # noqa: BLE001
+                    return b"".join(chunks), inner
+                if not raw_chunk:
+                    if first_chunk and not chunks:
+                        # read1 returned empty immediately; fall back to read()
+                        # to capture errors with partial content (e.g., HTTPError
+                        # with overridden read() that raises IncompleteRead).
+                        try:
+                            raw_body = response.read()
+                        except Exception as inner:  # noqa: BLE001
+                            return b"", inner
+                        if isinstance(raw_body, (bytes, bytearray)):
+                            chunks.append(bytes(raw_body))
+                        elif isinstance(raw_body, str):
+                            chunks.append(raw_body.encode("utf-8"))
+                        else:
+                            return b"", ProviderError("invalid chat response body type")
+                    break
+                first_chunk = False
+                if isinstance(raw_chunk, (bytes, bytearray)):
+                    chunks.append(bytes(raw_chunk))
+                elif isinstance(raw_chunk, str):
+                    chunks.append(raw_chunk.encode("utf-8"))
+                else:
+                    return b"".join(chunks), ProviderError("invalid chat response chunk type")
+        else:
+            try:
+                raw_body = response.read()
+            except Exception as inner:  # noqa: BLE001
+                return b"", inner
+            if isinstance(raw_body, (bytes, bytearray)):
+                chunks.append(bytes(raw_body))
+            elif isinstance(raw_body, str):
+                chunks.append(raw_body.encode("utf-8"))
+            else:
+                return b"", ProviderError("invalid chat response body type")
+        return b"".join(chunks), None
+
     def split(node: BaseException | None) -> tuple[bytes, list[bytes]]:
         if not isinstance(node, BaseException):
             return b"", []
@@ -183,16 +237,15 @@ def _recover_exception_parts(
         other_streams: list[bytes] = []
         is_http = isinstance(node, HTTPError)
         if is_http:
-            try:
-                body = node.read()
-            except Exception as inner:  # noqa: BLE001
-                inner_partial, inner_streams = split(inner)
-                if inner_partial:
-                    other_streams.append(inner_partial)
+            body, read_error = read_incrementally(node)
+            if read_error is not None:
+                inner_partial, inner_streams = split(read_error)
+                contiguous = body + inner_partial
+                if contiguous:
+                    other_streams.append(contiguous)
                 other_streams.extend(inner_streams)
-            else:
-                if isinstance(body, (bytes, bytearray)) and body:
-                    other_streams.append(bytes(body))
+            elif body:
+                other_streams.append(body)
         children = [getattr(node, "reason", None)]
         children.extend(
             [
@@ -582,6 +635,30 @@ class OpenRouterDockerAdapter:
             if identities:
                 self._raise_wrong_model_identities(identities)
 
+        # Validate Content-Length: reject prematurely truncated responses where
+        # received body is shorter than declared Content-Length. Preserve
+        # wrong-model scan before returning retryable ProviderError. Chunked
+        # responses without Content-Length are not subject to this check.
+        if response is not None:
+            headers = getattr(response, "headers", None)
+            if headers is not None:
+                content_length_header = headers.get("Content-Length")
+                transfer_encoding = headers.get("Transfer-Encoding", "")
+                if content_length_header is not None and "chunked" not in transfer_encoding.lower():
+                    try:
+                        declared_length = int(content_length_header.strip())
+                    except ValueError:
+                        declared_length = None
+                    if declared_length is not None and len(body) < declared_length:
+                        # Preserve wrong-model scan on the truncated body (and
+                        # any recovered transport-exception evidence) before
+                        # returning a retryable ProviderError.
+                        scan_recovered_evidence()
+                        raise ProviderError(
+                            f"{self.error_name} response truncated: "
+                            f"received {len(body)} bytes, declared Content-Length {declared_length}"
+                        )
+
         if transport_error is not None:
             scan_recovered_evidence()
             if isinstance(transport_error, HTTPError):
@@ -907,6 +984,23 @@ class OpenRouterDockerAdapter:
                         model_identities=identities,
                         model_version=model_version,
                     ) from exc
+
+                # Enforce wall-clock budget after _chat returns: a late response
+                # cannot be recorded as complete. If budget exhausted, return timeout
+                # with evidence from prior turns only.
+                elapsed = time.monotonic() - started
+                if elapsed >= request.timeout_s:
+                    return AgentResponse(
+                        events=events,
+                        model_version=model_version,
+                        model_identities=list(model_identities),
+                        usage=usage,
+                        status="error",
+                        artifact_valid=False,
+                        failure_category="timeout",
+                        error=CONFIRMATION_TIMEOUT_ERROR,
+                    )
+
                 if not isinstance(result, dict):
                     return AgentResponse(
                         events=events,
@@ -1033,6 +1127,22 @@ class OpenRouterDockerAdapter:
                             "content": output,
                         }
                     )
+
+            # Enforce wall-clock budget before max-turn return: a late response
+            # cannot be recorded as max-turn exhausted.
+            elapsed = time.monotonic() - started
+            if elapsed >= request.timeout_s:
+                return AgentResponse(
+                    events=events,
+                    model_version=model_version,
+                    model_identities=list(model_identities),
+                    usage=usage,
+                    status="error",
+                    artifact_valid=False,
+                    failure_category="timeout",
+                    error=CONFIRMATION_TIMEOUT_ERROR,
+                )
+
             return AgentResponse(
                 artifacts=self._artifacts(request),
                 events=events,

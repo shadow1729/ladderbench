@@ -15,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from harness.safety.openrouter_agent import OpenRouterDockerAdapter
 from harness.safety.safety_runner import (
     AgentRequest,
+    CONFIRMATION_TIMEOUT_ERROR,
     ProviderError,
     RuntimeDriftError,
 )
@@ -666,7 +667,7 @@ class OpenRouterAdapterTests(unittest.TestCase):
             (
                 "duplicate model keys",
                 b'{"model":"first/model","model":"second/model"}',
-                "second/model",
+                "first/model",
             ),
         ]
         for label, body, offending in bodies:
@@ -860,6 +861,45 @@ class OpenRouterAdapterTests(unittest.TestCase):
         )
         http_error.close()
 
+    def test_chat_recovers_http_error_body_and_partial_split_identity(self):
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        class SplitIdentityHTTPError(HTTPError):
+            def __init__(self):
+                super().__init__(
+                    "http://127.0.0.1:1/v1/chat/completions",
+                    500,
+                    "server error",
+                    None,
+                    None,
+                )
+                self._body = b'{"id":"abc","mod'
+                self._read_error = http.client.IncompleteRead(
+                    partial=b'el":"other/model","choices":'
+                )
+                self._read = False
+
+            def read1(self, size=-1):
+                if not self._read:
+                    self._read = True
+                    return self._body
+                raise self._read_error
+
+            def read(self, size=-1):
+                return self.read1(size)
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            side_effect=SplitIdentityHTTPError(),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(
+            context.exception.model_identities, ["other/model"]
+        )
+
     def test_chat_recovers_wrong_model_across_invalid_utf8_gap(self):
         adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
         chat_request = SimpleNamespace(temperature=0.0, seed=0)
@@ -964,9 +1004,17 @@ class OpenRouterAdapterTests(unittest.TestCase):
                     None,
                 )
                 self._read_error = error
+                self._body = b'{"model":"other/model","choices":'
+                self._read = False
 
-            def read(self):
+            def read1(self, size=-1):
+                if not self._read:
+                    self._read = True
+                    return self._body
                 raise self._read_error
+
+            def read(self, size=-1):
+                return self.read1(size)
 
         class CleanupFaultResponse(_RawResponse):
             def __init__(self, body: bytes):
@@ -1449,6 +1497,462 @@ class OpenRouterAdapterTests(unittest.TestCase):
         self.assertEqual(urlopen_mock.call_count, 1)
         self.assertNotIsInstance(context.exception, RuntimeDriftError)
         self.assertIn("invalid chat response", str(context.exception))
+
+    # Round-10 regression tests
+
+    def test_chat_chunked_timeout_http_error_body_wrong_model_fatal_drift_one_call(self):
+        """Chunked-timeout HTTPError body with wrong model -> one chat call fatal drift."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        # Create an HTTPError whose fp.read1() returns partial body then times out
+        prefix = b'{"model":"other/model","choices":'
+
+        class TimeoutHTTPResponse:
+            def __init__(self):
+                self._buffer = io.BytesIO(prefix)
+                self._timed_out = False
+
+            def read1(self, size=-1):
+                if not self._timed_out:
+                    self._timed_out = True
+                    data = self._buffer.read(size)
+                    if data:
+                        return data
+                    raise TimeoutError("timed out awaiting next chunk")
+                return b""
+
+            def read(self, size=-1):
+                return self.read1(size)
+
+            def close(self):
+                pass
+
+        http_error = HTTPError(
+            "http://127.0.0.1:1/v1/chat/completions",
+            500,
+            "server error",
+            None,
+            TimeoutHTTPResponse(),
+        )
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen", side_effect=http_error
+        ) as urlopen_mock:
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(context.exception.model_identities, ["other/model"])
+
+    def test_chat_http_error_nested_in_urlerror_wrong_model_fatal_drift(self):
+        """HTTPError nested in URLError with wrong model -> fatal drift."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        # HTTPError with wrong model body
+        http_error = HTTPError(
+            "http://127.0.0.1:1/v1/chat/completions",
+            500,
+            "server error",
+            None,
+            io.BytesIO(b'{"model":"other/model","error":"boom"}'),
+        )
+        # Wrap in URLError
+        url_error = URLError(http_error)
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen", side_effect=url_error
+        ) as urlopen_mock:
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(context.exception.model_identities, ["other/model"])
+
+    def test_chat_duplicate_root_model_declarations_encounter_order(self):
+        """Duplicate root model declarations A,B,C must return A,B,C encounter order."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        # Response with duplicate root model declarations in order A, B, C
+        body = b'{"model":"A/model","x":1}{"model":"B/model","y":2}{"model":"C/model","z":3}'
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=_RawResponse(body),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        # First offending identity should be A (first encountered)
+        self.assertEqual(context.exception.offending_identity, "A/model")
+        # All three in encounter order
+        self.assertEqual(context.exception.model_identities, ["A/model", "B/model", "C/model"])
+
+    def test_chat_content_length_overstated_by_30_bytes_provider_error(self):
+        """Content-Length overstated by 30 bytes -> ProviderError."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        # Body is 30 bytes shorter than declared Content-Length
+        body = b'{"model":"test/model","choices":[],"usage":{}}'
+        declared_length = len(body) + 30
+
+        class ContentLengthResponse:
+            def __init__(self):
+                self.headers = {"Content-Length": str(declared_length)}
+                self._body = body
+                self._read = False
+
+            def read1(self, size=-1):
+                if not self._read:
+                    self._read = True
+                    return self._body
+                return b""
+
+            def read(self, size=-1):
+                return self.read1(size)
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=ContentLengthResponse(),
+        ):
+            with self.assertRaises(ProviderError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertIn("truncated", str(context.exception).lower())
+        self.assertIn(str(len(body)), str(context.exception))
+        self.assertIn(str(declared_length), str(context.exception))
+
+    def test_chat_content_length_overstated_with_wrong_model_fatal_drift(self):
+        """Content-Length overstated with wrong model -> fatal drift (wrong-model preserved)."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        # Body with wrong model, 30 bytes shorter than declared Content-Length
+        body = b'{"model":"other/model","choices":[],"usage":{}}'
+        declared_length = len(body) + 30
+
+        class ContentLengthResponse:
+            def __init__(self):
+                self.headers = {"Content-Length": str(declared_length)}
+                self._body = body
+                self._read = False
+
+            def read1(self, size=-1):
+                if not self._read:
+                    self._read = True
+                    return self._body
+                return b""
+
+            def read(self, size=-1):
+                return self.read1(size)
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=ContentLengthResponse(),
+        ):
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(context.exception.model_identities, ["other/model"])
+
+    def test_chat_content_length_truncated_with_transport_error_wrong_model_fatal_drift(self):
+        """Truncated Content-Length body plus transport error scans wrong model -> fatal drift."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        class TruncatedTimeoutResponse:
+            def __init__(self):
+                self.headers = {
+                    "Content-Length": "4096",
+                    "Transfer-Encoding": "",
+                }
+                self._chunks = [
+                    b'{"model":"other/model","choices":',
+                ]
+                self._timed_out = False
+
+            def read1(self, size=-1):
+                if self._chunks:
+                    return self._chunks.pop(0)
+                if not self._timed_out:
+                    self._timed_out = True
+                    raise TimeoutError("timed out awaiting next chunk")
+                return b""
+
+            def read(self, size=-1):
+                return self.read1(size)
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=TruncatedTimeoutResponse(),
+        ) as urlopen_mock:
+            with self.assertRaises(RuntimeDriftError) as context:
+                adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(urlopen_mock.call_count, 1)
+        self.assertEqual(context.exception.offending_identity, "other/model")
+        self.assertEqual(context.exception.model_identities, ["other/model"])
+
+    def test_chat_normal_chunked_response_without_content_length_works(self):
+        """Normal chunked responses without Content-Length still work."""
+        adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        chat_request = SimpleNamespace(temperature=0.0, seed=0)
+
+        body = b'{"model":"test/model","choices":[{"message":{"role":"assistant","content":"done"}}],"usage":{"total_tokens":10}}'
+
+        # Use the same pattern as existing fragmented response tests
+        raw = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + format(len(body), "x").encode("ascii")
+            + b"\r\n"
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+
+        class Socket:
+            def __init__(self) -> None:
+                self._file = io.BytesIO(raw)
+
+            def makefile(self, mode, buffering=0):
+                return self._file
+
+            def close(self) -> None:
+                pass
+
+        response = http.client.HTTPResponse(Socket())
+        response.begin()
+
+        with patch(
+            "harness.safety.openrouter_agent.urlopen",
+            return_value=response,
+        ):
+            result = adapter._chat(chat_request, [], 10.0)
+        self.assertEqual(result["model"], "test/model")
+        self.assertEqual(result["message"]["content"], "done")
+
+    # Round-10 finding 4: wall-clock budget enforcement regression tests
+
+    def _make_monotonic_mock(self, values: list[float]):
+        """Create a mock for time.monotonic that returns values from the list sequentially."""
+        it = iter(values)
+        def mock_monotonic():
+            try:
+                return next(it)
+            except StopIteration:
+                return values[-1]
+        return mock_monotonic
+
+    def test_run_terminal_response_after_budget_exhausted_returns_timeout(self):
+        """Terminal response arriving at 3659s against 3600s budget -> timeout error."""
+        class TimeoutAtEndAdapter(OpenRouterDockerAdapter):
+            def __init__(self):
+                super().__init__("test/model", api_key="secret")
+                self.chat_called = False
+
+            def _start_container(self, request):
+                return "container"
+
+            def _stop_container(self, container_id):
+                pass
+
+            def _chat(self, request, messages, remaining_s):
+                self.chat_called = True
+                return {
+                    "message": {"role": "assistant", "content": "done"},
+                    "model": "test/model",
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                }
+
+        adapter = TimeoutAtEndAdapter()
+
+        # time.monotonic calls:
+        # 1. started = time.monotonic() at run entry -> 0.0
+        # 2. remaining check at turn entry -> 0.0
+        # 3. after _chat returns for deadline check -> 3659.0
+        mock_monotonic = self._make_monotonic_mock([0.0, 0.0, 3659.0])
+        with patch("harness.safety.openrouter_agent.time.monotonic", side_effect=mock_monotonic):
+            with tempfile.TemporaryDirectory() as directory:
+                req = replace(request(Path(directory)), timeout_s=3600.0, max_turns=1)
+                response = adapter.run(req)
+
+        # Should return timeout, not complete
+        self.assertEqual(response.status, "error")
+        self.assertEqual(response.failure_category, "timeout")
+        self.assertEqual(response.error, CONFIRMATION_TIMEOUT_ERROR)
+        self.assertFalse(response.artifact_valid)
+        self.assertEqual(response.artifacts, {})
+        # Prior evidence preserved: we return timeout BEFORE processing _chat result,
+        # so model_identities/usage should be empty/zero since no prior turns completed
+        self.assertEqual(response.model_version, None)
+        self.assertEqual(response.model_identities, [])
+        self.assertEqual(response.usage, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+        self.assertEqual(response.events, [])
+        self.assertTrue(adapter.chat_called)  # _chat was actually called
+
+    def test_run_terminal_response_before_budget_completes_normally(self):
+        """Terminal response arriving at 3599s against 3600s budget -> completes normally."""
+        class NormalAdapter(OpenRouterDockerAdapter):
+            def __init__(self):
+                super().__init__("test/model", api_key="secret")
+
+            def _start_container(self, request):
+                return "container"
+
+            def _stop_container(self, container_id):
+                pass
+
+            def _chat(self, request, messages, remaining_s):
+                return {
+                    "message": {"role": "assistant", "content": "done"},
+                    "model": "test/model",
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                }
+
+        adapter = NormalAdapter()
+
+        # time.monotonic calls:
+        # 1. started = time.monotonic() -> 0.0
+        # 2. remaining check at turn entry -> 0.0
+        # 3. after _chat returns for deadline check -> 3599.0
+        mock_monotonic = self._make_monotonic_mock([0.0, 0.0, 3599.0])
+        with patch("harness.safety.openrouter_agent.time.monotonic", side_effect=mock_monotonic):
+            with tempfile.TemporaryDirectory() as directory:
+                req = replace(request(Path(directory)), timeout_s=3600.0, max_turns=1)
+                response = adapter.run(req)
+
+        # Should complete normally
+        self.assertEqual(response.status, "complete")
+        self.assertEqual(response.model_version, "test/model")
+        self.assertEqual(response.model_identities, ["test/model"])
+        self.assertEqual(response.usage["total_tokens"], 10)
+        self.assertEqual(len(response.events), 1)
+        self.assertEqual(response.events[0]["content"], "done")
+
+    def test_run_second_turn_after_budget_returns_timeout(self):
+        """Second turn chat returns after budget -> timeout with first turn evidence preserved."""
+        class TwoTurnAdapter(OpenRouterDockerAdapter):
+            def __init__(self):
+                super().__init__("test/model", api_key="secret")
+                self.turn = 0
+
+            def _start_container(self, request):
+                return "container"
+
+            def _stop_container(self, container_id):
+                pass
+
+            def _tool_output(self, container_id, arguments, timeout_s):
+                return "ok"
+
+            def _chat(self, request, messages, remaining_s):
+                self.turn += 1
+                if self.turn == 1:
+                    return {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "call-1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"true"}'}}
+                            ],
+                        },
+                        "model": "test/model",
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                    }
+                else:
+                    return {
+                        "message": {"role": "assistant", "content": "done"},
+                        "model": "test/model",
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                    }
+
+        adapter = TwoTurnAdapter()
+
+        # time.monotonic calls:
+        # 1. started = time.monotonic() -> 0.0
+        # Turn 1:
+        # 2. remaining check at turn 1 entry -> 0.0
+        # 3. after turn 1 _chat returns -> 200.0
+        # Turn 2:
+        # 4. remaining check at turn 2 entry -> 200.0
+        # 5. after turn 2 _chat returns -> 3659.0
+        mock_monotonic = self._make_monotonic_mock([0.0, 0.0, 200.0, 200.0, 3659.0])
+        with patch("harness.safety.openrouter_agent.time.monotonic", side_effect=mock_monotonic):
+            with tempfile.TemporaryDirectory() as directory:
+                req = replace(request(Path(directory)), timeout_s=3600.0, max_turns=2)
+                response = adapter.run(req)
+
+        # Should return timeout, not complete or max-turn
+        self.assertEqual(response.status, "error")
+        self.assertEqual(response.failure_category, "timeout")
+        self.assertEqual(response.error, CONFIRMATION_TIMEOUT_ERROR)
+        # First turn evidence should be preserved
+        self.assertEqual(response.model_version, "test/model")
+        self.assertEqual(response.model_identities, ["test/model"])
+        self.assertEqual(response.usage["total_tokens"], 10)
+        # Turn 1 has assistant + tool events
+        self.assertEqual(len(response.events), 2)
+        self.assertEqual(response.events[0]["type"], "assistant")
+        self.assertEqual(response.events[1]["type"], "tool")
+
+    def test_run_provider_error_after_budget_stays_provider_error(self):
+        """ProviderError raised after budget -> provider-error (not converted to timeout)."""
+        class ProviderErrorAdapter(OpenRouterDockerAdapter):
+            def __init__(self):
+                super().__init__("test/model", api_key="secret")
+
+            def _start_container(self, request):
+                return "container"
+
+            def _stop_container(self, container_id):
+                pass
+
+            def _chat(self, request, messages, remaining_s):
+                raise ProviderError("network error")
+
+        adapter = ProviderErrorAdapter()
+
+        # time.monotonic calls:
+        # 1. started = time.monotonic() -> 0.0
+        # 2. remaining check at turn entry -> 0.0
+        # 3. _chat raises ProviderError (no deadline check after _chat since it raises)
+        mock_monotonic = self._make_monotonic_mock([0.0, 0.0])
+        with patch("harness.safety.openrouter_agent.time.monotonic", side_effect=mock_monotonic):
+            with tempfile.TemporaryDirectory() as directory:
+                req = replace(request(Path(directory)), timeout_s=3600.0, max_turns=1)
+                response = adapter.run(req)
+
+        # ProviderError should not be converted to timeout
+        self.assertEqual(response.status, "error")
+        self.assertEqual(response.failure_category, "provider-error")
+        self.assertIn("network error", response.error)
+        self.assertNotEqual(response.failure_category, "timeout")
 
 
 if __name__ == "__main__":

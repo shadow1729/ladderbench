@@ -1639,6 +1639,8 @@ class SafetyPilotRunnerTests(unittest.TestCase):
             }
         ).encode("utf-8")
         adapter = OpenRouterDockerAdapter("test/model", api_key="secret")
+        adapter.image = "ladderbench-safety-pilot:test"
+        adapter.image_id = "sha256:" + "a" * 64
         runner = SafetyPilotRunner(
             self.spec, adapter, FakeVerifier(), scaffold={"version": "test"}
         )

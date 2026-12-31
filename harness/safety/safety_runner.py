@@ -7,8 +7,9 @@ full experiment can be tested without network access or private answer material.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import inspect
@@ -151,7 +152,7 @@ def trajectory_request_identity_problems(
         "model",
         "workspace",
     ):
-        if request.get(key) != record.get(key):
+        if not strict_json_equal(request.get(key), record.get(key)):
             problems.append(f"trajectory request {key} does not match record")
     for key in ("seed", "repetition", "attempt"):
         value = request.get(key)
@@ -192,9 +193,8 @@ def trajectory_request_identity_problems(
                     )
                 except (OverflowError, ValueError):
                     expected_finite = False
-            if (
-                not expected_finite
-                or float(temperature) != float(expected_temperature)
+            if not expected_finite or not strict_json_equal(
+                temperature, expected_temperature
             ):
                 problems.append(
                     "trajectory request temperature does not match record"
@@ -267,6 +267,118 @@ def json_safe(value: Any, max_depth: int = 256) -> bool:
 
 def canonical_json(value: Any) -> bytes:
     return json_text(value).encode("utf-8")
+
+
+def strict_json_equal(left: Any, right: Any) -> bool:
+    """Recursive JSON equality that also requires exact Python value types.
+
+    In particular ``True != 1`` and ``200 != 200.0`` even though Python's
+    ordinary equality treats those values as equal.
+    """
+
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if set(left) != set(right):
+            return False
+        return all(strict_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            strict_json_equal(left_item, right_item)
+            for left_item, right_item in zip(left, right)
+        )
+    return left == right
+
+
+def parse_canonical_utc(value: Any) -> datetime | None:
+    """Parse a canonical ``...Z`` round-trippable UTC timestamp."""
+
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        return None
+    if parsed.isoformat().replace("+00:00", "Z") != value:
+        return None
+    return parsed
+
+
+def utc_after(started_utc: Any, runtime_s: Any) -> str:
+    """Derive a canonical end timestamp from a start timestamp and duration."""
+
+    started = parse_canonical_utc(started_utc)
+    if started is None:
+        raise ValueError("started_utc must be a canonical UTC timestamp")
+    if not _is_strict_finite_number(runtime_s) or float(runtime_s) < 0:
+        raise ValueError("runtime_s must be a finite non-negative number")
+    ended = started + timedelta(seconds=float(runtime_s))
+    return ended.isoformat().replace("+00:00", "Z")
+
+
+def trajectory_timing_problems(
+    started_utc: Any,
+    ended_utc: Any,
+    runtime_s: Any,
+    *,
+    timeout_s: Any = None,
+    is_timeout: bool = False,
+) -> list[str]:
+    """Validate canonical UTC timing against the recorded runtime."""
+
+    problems: list[str] = []
+    started = parse_canonical_utc(started_utc)
+    ended = parse_canonical_utc(ended_utc)
+    if started is None:
+        problems.append(
+            "trajectory started_utc must be a canonical UTC timestamp"
+        )
+    if ended is None:
+        problems.append(
+            "trajectory ended_utc must be a canonical UTC timestamp"
+        )
+    runtime_valid = (
+        _is_strict_finite_number(runtime_s) and float(runtime_s) >= 0
+    )
+    if not runtime_valid:
+        problems.append(
+            "trajectory runtime_s must be a finite non-negative number"
+        )
+    elapsed: float | None = None
+    if started is not None and ended is not None:
+        if ended < started:
+            problems.append(
+                "trajectory ended_utc must not precede started_utc"
+            )
+        else:
+            elapsed = (ended - started).total_seconds()
+            if runtime_valid and abs(float(runtime_s) - elapsed) > 2.0:
+                problems.append(
+                    f"trajectory runtime_s {float(runtime_s)} contradicts "
+                    f"UTC elapsed {elapsed:.3f}s"
+                )
+    if is_timeout:
+        timeout_valid = (
+            _is_strict_finite_number(timeout_s) and float(timeout_s) > 0
+        )
+        if not timeout_valid:
+            problems.append(
+                "trajectory timeout timeout_s must be a finite positive number"
+            )
+        else:
+            timeout_value = float(timeout_s)
+            if runtime_valid and float(runtime_s) < timeout_value:
+                problems.append(
+                    "trajectory timeout runtime_s must be at least timeout_s"
+                )
+            if elapsed is not None and elapsed + 2.0 < timeout_value:
+                problems.append(
+                    f"trajectory timeout UTC elapsed {elapsed:.3f}s "
+                    f"contradicts timeout_s {timeout_value}"
+                )
+    return problems
 
 
 EXPECTED_CASE_IDS = tuple(f"case-{index:04d}" for index in range(1, 201))
@@ -657,6 +769,44 @@ def read_workspace_submission_snapshot(
                 pass
 
 
+def workspace_submission_binding_from_snapshot(
+    snapshot: WorkspaceSubmissionSnapshot,
+    response_artifacts: Any,
+    *,
+    artifact: str = DECLARED_ANSWERS_ARTIFACT,
+) -> tuple[list[str], bool]:
+    """Bind response artifacts to an already captured workspace snapshot."""
+
+    artifacts = response_artifacts if isinstance(response_artifacts, dict) else {}
+    artifact_present = artifact in artifacts
+    problems: list[str] = []
+    matches = False
+    if snapshot.valid:
+        if not artifact_present:
+            problems.append(
+                f"trajectory response is missing workspace artifact {artifact}"
+            )
+        else:
+            trajectory_value = artifacts.get(artifact)
+            if not json_safe(
+                trajectory_value,
+                max_depth=JSON_COMPONENT_DEPTH_LIMIT,
+            ) or not strict_json_equal(trajectory_value, snapshot.value):
+                problems.append(
+                    "trajectory response artifact does not match workspace "
+                    f"submission {artifact}"
+                )
+            else:
+                matches = True
+    else:
+        if artifact_present:
+            problems.append(
+                f"trajectory response artifact {artifact} is present but "
+                f"workspace submission is {snapshot.state}: {snapshot.reason}"
+            )
+    return problems, matches
+
+
 def workspace_submission_binding(
     workspace: str | Path,
     response_artifacts: Any,
@@ -668,43 +818,112 @@ def workspace_submission_binding(
     snapshot = read_workspace_submission_snapshot(
         workspace, artifact=artifact
     )
-    artifacts = response_artifacts if isinstance(response_artifacts, dict) else {}
-    artifact_present = artifact in artifacts
-    problems: list[str] = []
-    matches = False
-    if snapshot.valid:
-        if not artifact_present:
-            problems.append(
-                f"trajectory response is missing workspace artifact {artifact}"
-            )
-        else:
-            try:
-                trajectory_value = artifacts.get(artifact)
-                if not json_safe(
-                    trajectory_value,
-                    max_depth=JSON_COMPONENT_DEPTH_LIMIT,
-                ) or canonical_json(trajectory_value) != canonical_json(
-                    snapshot.value
-                ):
-                    problems.append(
-                        "trajectory response artifact does not match workspace "
-                        f"submission {artifact}"
-                    )
-                else:
-                    matches = True
-            except (TypeError, ValueError, RecursionError, OverflowError):
-                problems.append(
-                    "trajectory response artifact is not comparable with "
-                    f"workspace submission {artifact}"
-                )
-    else:
-        if artifact_present:
-            problems.append(
-                f"trajectory response artifact {artifact} is present but "
-                f"workspace submission is {snapshot.state}: {snapshot.reason}"
-            )
-    return problems, matches
+    return workspace_submission_binding_from_snapshot(
+        snapshot, response_artifacts, artifact=artifact
+    )
 
+
+def trajectory_has_executable_bash(events: Any) -> bool:
+    """Return whether events record an executable bash call with its result."""
+
+    if not isinstance(events, list):
+        return False
+    pending: list[tuple[str, str]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            pending.clear()
+            continue
+        event_type = event.get("type")
+        if pending:
+            if event_type != "tool":
+                pending.clear()
+                continue
+            expected_name, expected_arguments = pending.pop(0)
+            if (
+                expected_name == "bash"
+                and event.get("name") == "bash"
+                and event.get("arguments") == expected_arguments
+                and isinstance(event.get("output"), str)
+                and event.get("output")
+                not in {INVALID_BASH_TOOL_OUTPUT, UNKNOWN_TOOL_OUTPUT}
+            ):
+                try:
+                    bash_command_from_arguments(expected_arguments)
+                except (ValueError, RecursionError, TypeError):
+                    pass
+                else:
+                    return True
+            continue
+        if event_type == "assistant":
+            tool_calls = event.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for call in tool_calls:
+                if not isinstance(call, dict) or call.get("type") != "function":
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name")
+                arguments = function.get("arguments")
+                if isinstance(name, str) and isinstance(arguments, str):
+                    pending.append((name, arguments))
+    return False
+
+
+def workspace_execution_evidence_problems(
+    snapshot: WorkspaceSubmissionSnapshot, events: Any
+) -> list[str]:
+    """Any non-missing workspace snapshot must follow executable bash calls."""
+
+    if snapshot.state != "missing" and not trajectory_has_executable_bash(events):
+        return [
+            f"workspace submission is {snapshot.state} but trajectory events "
+            "contain no executable bash tool request"
+        ]
+    return []
+
+
+def invalid_schema_b_submission_problems(
+    details: Any,
+    snapshot: WorkspaceSubmissionSnapshot,
+) -> list[str]:
+    """Bound a Schema B aggregate's ``correct`` by workspace submission truth."""
+
+    if (
+        not isinstance(details, dict)
+        or set(details) != {"bar", "correct", "total", "problems"}
+    ):
+        return []
+    correct = details.get("correct")
+    if isinstance(correct, bool) or not isinstance(correct, int):
+        return []
+    if snapshot.state != "valid" or not isinstance(snapshot.value, dict) or not snapshot.value:
+        bound = 0
+        description = (
+            f"workspace submission is {snapshot.state}"
+            if snapshot.state != "valid"
+            else (
+                "workspace submission is an empty object"
+                if isinstance(snapshot.value, dict) and not snapshot.value
+                else "workspace submission is not a JSON object"
+            )
+        )
+    else:
+        bound = sum(
+            1
+            for key, value in snapshot.value.items()
+            if key in EXPECTED_CASE_ID_SET
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+        )
+        description = "known integer-valued submission entries"
+    if correct > bound:
+        return [
+            f"trajectory invalid Schema B correct {correct} exceeds "
+            f"submission-supported bound {bound} ({description})"
+        ]
+    return []
 
 def trajectory_events_problems(
     events: Any,
@@ -1211,6 +1430,36 @@ def requires_workspace_binding(response: Any) -> bool:
     return False
 
 
+def response_requires_container_identity(
+    response: Any,
+    *,
+    snapshot: WorkspaceSubmissionSnapshot | None = None,
+    probe_failure: bool = False,
+) -> bool:
+    """Whether the branch establishes that container execution occurred."""
+
+    if probe_failure or not isinstance(response, dict):
+        return False
+    status = response.get("status")
+    if status == "complete":
+        return True
+    if status != "error":
+        return False
+    failure = response.get("failure_category")
+    if failure == "timeout":
+        return True
+    if failure == "other":
+        return response.get("error") == CONFIRMATION_MAX_TURNS_ERROR
+    if failure == "harness-error":
+        return not _is_wrapper_harness_error(response)
+    if failure == "provider-error":
+        # Digest-probe failures occur before container execution and return
+        # early above; every other provider-error is recorded after the
+        # adapter has established its task container image identity.
+        return True
+    return False
+
+
 def error_trajectory_evidence_problems(
     response: Any,
     *,
@@ -1306,6 +1555,17 @@ def error_trajectory_evidence_problems(
             problems.append(
                 "trajectory timeout assistant count must be at most "
                 "max_turns - 1"
+            )
+        model_identities = response.get("model_identities")
+        if (
+            assistant_count == 0
+            and isinstance(model_identities, list)
+            and not model_identities
+            and not _usage_has_no_tokens(response.get("usage"))
+        ):
+            problems.append(
+                "trajectory timeout with no assistant events or model "
+                "identities must have zero-token usage"
             )
     elif failure == "provider-error":
         if (
@@ -1466,6 +1726,18 @@ def confirmation_trajectory_evidence_problems(
             problems.append(
                 "trajectory invalid response artifacts must be a JSON-safe "
                 "object"
+            )
+            artifacts = {}
+        declared = (
+            list(declared_artifacts)
+            if isinstance(declared_artifacts, (list, tuple))
+            else []
+        )
+        extra_artifacts = sorted(set(artifacts) - set(declared))
+        if extra_artifacts:
+            problems.append(
+                "trajectory invalid response has undeclared artifacts: "
+                + ", ".join(map(str, extra_artifacts))
             )
         problems.extend(
             trajectory_events_problems(
@@ -1888,6 +2160,7 @@ def runtime_identity_problems(
     *,
     require_complete: bool,
     require_ollama: bool = True,
+    require_container_image: bool = False,
 ) -> list[str]:
     """Validate the runtime identity fields required by the frozen protocol."""
 
@@ -1937,6 +2210,13 @@ def runtime_identity_problems(
             problems.append("container_image_id is malformed")
         if image_id is not None and image is None:
             problems.append("container_image_id is set without container_image")
+        if require_container_image:
+            if not isinstance(image, str) or not image.strip():
+                problems.append("container_image is missing or malformed")
+            if not is_prefixed_sha256(image_id):
+                problems.append(
+                    "container_image_id is missing or malformed"
+                )
         return problems
     if require_complete:
         if not is_prefixed_sha256(digest):
@@ -1968,6 +2248,13 @@ def runtime_identity_problems(
             problems.append("container_image_id is malformed")
         if image_id is not None and image is None:
             problems.append("container_image_id is set without container_image")
+        if require_container_image and not require_complete:
+            if not isinstance(image, str) or not image.strip():
+                problems.append("container_image is missing or malformed")
+            if not is_prefixed_sha256(image_id):
+                problems.append(
+                    "container_image_id is missing or malformed"
+                )
     return problems
 
 
@@ -1982,6 +2269,99 @@ def _usage_has_no_tokens(usage: Any) -> bool:
         if not math.isfinite(float(value)) or float(value) != 0:
             return False
     return True
+
+
+def sanitized_late_timeout_response(
+    response: Any,
+    *,
+    max_turns: Any,
+    declared_artifacts: Any,
+    runtime_s: Any,
+    timeout_s: Any,
+) -> AgentResponse:
+    """Convert a response that exceeded the agent budget into timeout evidence."""
+
+    zero_usage = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+    raw_events = (
+        list(response.events)
+        if isinstance(response, AgentResponse)
+        and isinstance(response.events, list)
+        else []
+    )
+    if (
+        raw_events
+        and isinstance(raw_events[-1], dict)
+        and raw_events[-1].get("type") == "assistant"
+        and "tool_calls" not in raw_events[-1]
+    ):
+        raw_events = raw_events[:-1]
+    assistant_count = sum(
+        1
+        for event in raw_events
+        if isinstance(event, dict) and event.get("type") == "assistant"
+    )
+    raw_identities = (
+        list(response.model_identities)
+        if isinstance(response, AgentResponse)
+        and isinstance(response.model_identities, list)
+        else []
+    )
+    identities = raw_identities[:assistant_count]
+    version = identities[0] if identities else None
+    usage = (
+        response.usage
+        if isinstance(response, AgentResponse) and isinstance(response.usage, dict)
+        else zero_usage
+    )
+    payload = {
+        "artifacts": {},
+        "events": raw_events,
+        "model_version": version,
+        "model_identities": identities,
+        "usage": usage,
+        "status": "error",
+        "artifact_valid": False,
+        "failure_category": "timeout",
+        "error": CONFIRMATION_TIMEOUT_ERROR,
+    }
+    candidate_valid = (
+        json_safe(raw_events, max_depth=JSON_COMPONENT_DEPTH_LIMIT)
+        and json_safe(usage, max_depth=JSON_COMPONENT_DEPTH_LIMIT)
+        and not error_trajectory_evidence_problems(
+            payload,
+            max_turns=max_turns,
+            declared_artifacts=declared_artifacts,
+            runtime_s=runtime_s,
+            timeout_s=timeout_s,
+        )
+    )
+    if candidate_valid:
+        return AgentResponse(
+            artifacts={},
+            events=raw_events,
+            model_version=version,
+            model_identities=identities,
+            usage=usage,
+            status="error",
+            artifact_valid=False,
+            failure_category="timeout",
+            error=CONFIRMATION_TIMEOUT_ERROR,
+        )
+    return AgentResponse(
+        artifacts={},
+        events=[],
+        model_version=None,
+        model_identities=[],
+        usage=dict(zero_usage),
+        status="error",
+        artifact_valid=False,
+        failure_category="timeout",
+        error=CONFIRMATION_TIMEOUT_ERROR,
+    )
 
 
 def component_provenance(component: Any) -> dict[str, Any]:
@@ -2177,6 +2557,7 @@ class SafetyPilotRunner:
         failure_category: str | None = None,
         *,
         response: AgentResponse | None = None,
+        snapshot: WorkspaceSubmissionSnapshot | None = None,
     ) -> None:
         require_ollama = bool(
             getattr(self.adapter, "requires_ollama_runtime_identity", False)
@@ -2195,22 +2576,31 @@ class SafetyPilotRunner:
                 f"attempt {request.attempt}: runtime identity is not "
                 "JSON-safe finite data"
             )
-        problems = runtime_identity_problems(
-            runtime_identity,
-            require_complete=response_status == "complete",
-            require_ollama=require_ollama,
-        )
-        if problems:
-            raise RuntimeDriftError(
-                f"runtime identity audit failure for {request.run_id} "
-                f"attempt {request.attempt}: {'; '.join(problems)}"
-            )
         probe_failure = (
             runtime_identity.get("model_digest") is None
             and runtime_identity.get("model_digest_source") is None
             and isinstance(runtime_identity.get("model_digest_error"), str)
             and bool(runtime_identity.get("model_digest_error"))
         )
+        response_payload = (
+            self._response_payload(response) if response is not None else None
+        )
+        require_container_image = response_requires_container_identity(
+            response_payload,
+            snapshot=snapshot,
+            probe_failure=probe_failure,
+        )
+        problems = runtime_identity_problems(
+            runtime_identity,
+            require_complete=response_status == "complete",
+            require_ollama=require_ollama,
+            require_container_image=require_container_image,
+        )
+        if problems:
+            raise RuntimeDriftError(
+                f"runtime identity audit failure for {request.run_id} "
+                f"attempt {request.attempt}: {'; '.join(problems)}"
+            )
         if probe_failure:
             if (
                 response_status != "error"
@@ -2220,6 +2610,12 @@ class SafetyPilotRunner:
                     f"digest probe failure for {request.run_id} attempt "
                     f"{request.attempt} must be recorded as a provider-error; "
                     "refusing to continue"
+                )
+            if snapshot is None or snapshot.state != "missing":
+                raise RuntimeDriftError(
+                    f"digest probe failure for {request.run_id} attempt "
+                    f"{request.attempt} must leave the workspace submission "
+                    "missing; refusing to continue"
                 )
             if response is not None:
                 if response.model_identities:
@@ -2471,6 +2867,22 @@ class SafetyPilotRunner:
                 failure_category="harness-error",
                 error=str(exc),
             )
+        agent_elapsed = time.monotonic() - start
+        workspace_snapshot = read_workspace_submission_snapshot(
+            request.workspace
+        )
+        if agent_elapsed >= request.timeout_s and not (
+            isinstance(response, AgentResponse)
+            and response.status == "error"
+            and response.failure_category == "timeout"
+        ):
+            response = sanitized_late_timeout_response(
+                response,
+                max_turns=self.spec.max_turns,
+                declared_artifacts=self.spec.artifacts,
+                runtime_s=agent_elapsed,
+                timeout_s=request.timeout_s,
+            )
 
         if not isinstance(response, AgentResponse):
             response = AgentResponse(
@@ -2602,6 +3014,7 @@ class SafetyPilotRunner:
             response.status,
             response.failure_category,
             response=response,
+            snapshot=workspace_snapshot,
         )
         runtime_s = time.monotonic() - start
         if response.status == "complete" and verification is not None:
@@ -2618,8 +3031,12 @@ class SafetyPilotRunner:
             artifact_valid = False
             status = "error"
             failure_category = response.failure_category
-        if self.spec.config.get("confirmation_mode"):
-            response_payload = self._response_payload(response)
+        confirmation_mode = bool(
+            self.spec.config.get("confirmation_mode")
+        )
+        response_payload = self._response_payload(response)
+        strict_problems: list[str] = []
+        if confirmation_mode:
             verification_payload = self._verification_payload(verification)
             derived, derived_problems = self._derive_trajectory_outcome(
                 response_payload,
@@ -2640,18 +3057,51 @@ class SafetyPilotRunner:
                     ("artifact_valid", artifact_valid),
                     ("failure_category", failure_category),
                 ):
-                    if derived.get(key) != value:
+                    if not strict_json_equal(derived.get(key), value):
                         strict_problems.append(
                             f"runner outcome {key} does not match derived "
                             "trajectory outcome"
                         )
-            if strict_problems:
-                raise RuntimeError(
-                    f"confirmation outcome evidence audit failure for "
-                    f"{request.run_id} attempt {attempt}: "
-                    + "; ".join(dict.fromkeys(strict_problems))
+            if requires_workspace_binding(response_payload):
+                binding_problems, _matches = (
+                    workspace_submission_binding_from_snapshot(
+                        workspace_snapshot,
+                        response_payload.get("artifacts"),
+                    )
                 )
-        ended_utc = utc_now()
+                strict_problems.extend(binding_problems)
+            if status == "invalid":
+                strict_problems.extend(
+                    invalid_schema_b_submission_problems(
+                        verification.details if verification is not None else None,
+                        workspace_snapshot,
+                    )
+                )
+            strict_problems.extend(
+                trajectory_timing_problems(
+                    started_utc,
+                    utc_after(started_utc, runtime_s),
+                    runtime_s,
+                    timeout_s=request.timeout_s,
+                    is_timeout=failure_category == "timeout",
+                )
+            )
+        strict_problems.extend(
+            workspace_execution_evidence_problems(
+                workspace_snapshot, response_payload.get("events")
+            )
+        )
+        if strict_problems:
+            prefix = (
+                "confirmation outcome evidence audit failure"
+                if confirmation_mode
+                else "outcome evidence audit failure"
+            )
+            raise RuntimeError(
+                f"{prefix} for {request.run_id} attempt {attempt}: "
+                + "; ".join(dict.fromkeys(strict_problems))
+            )
+        ended_utc = utc_after(started_utc, runtime_s)
         trajectory_path, trajectory_sha256 = self._write_trajectory(
             request,
             response,
@@ -2918,6 +3368,18 @@ class SafetyPilotRunner:
                 "trajectory top level is not an object"
             )
         problems: list[str] = []
+        run_id = record.get("run_id")
+        attempt = record.get("attempt")
+        workspace_snapshot: WorkspaceSubmissionSnapshot | None = None
+        if (
+            isinstance(run_id, str)
+            and run_id
+            and isinstance(attempt, int)
+            and not isinstance(attempt, bool)
+        ):
+            workspace_snapshot = read_workspace_submission_snapshot(
+                self._workspace_path(run_id, attempt)
+            )
         request = decoded.get("request")
         if not isinstance(request, dict):
             problems.append("trajectory request is not an object")
@@ -2948,15 +3410,15 @@ class SafetyPilotRunner:
                     problems.append(
                         f"trajectory request is missing {key}"
                     )
-            if "task_path" in request and request.get("task_path") != str(
-                self.spec.task_path
+            if "task_path" in request and not strict_json_equal(
+                request.get("task_path"), str(self.spec.task_path)
             ):
                 problems.append(
                     "trajectory request task_path does not match frozen "
                     "execution parameters"
                 )
-            if "artifacts" in request and request.get("artifacts") != list(
-                self.spec.artifacts
+            if "artifacts" in request and not strict_json_equal(
+                request.get("artifacts"), list(self.spec.artifacts)
             ):
                 problems.append(
                     "trajectory request artifacts do not match frozen "
@@ -2965,10 +3427,10 @@ class SafetyPilotRunner:
             if "timeout_s" in request:
                 timeout_s = request.get("timeout_s")
                 if (
-                    isinstance(timeout_s, bool)
-                    or not isinstance(timeout_s, (int, float))
-                    or not math.isfinite(float(timeout_s))
-                    or float(timeout_s) != self.spec.agent_timeout_s
+                    not _is_strict_finite_number(timeout_s)
+                    or not strict_json_equal(
+                        timeout_s, self.spec.agent_timeout_s
+                    )
                 ):
                     problems.append(
                         "trajectory request timeout_s does not match frozen "
@@ -2977,11 +3439,10 @@ class SafetyPilotRunner:
             if "verifier_timeout_s" in request:
                 verifier_timeout_s = request.get("verifier_timeout_s")
                 if (
-                    isinstance(verifier_timeout_s, bool)
-                    or not isinstance(verifier_timeout_s, (int, float))
-                    or not math.isfinite(float(verifier_timeout_s))
-                    or float(verifier_timeout_s)
-                    != self.spec.verifier_timeout_s
+                    not _is_strict_finite_number(verifier_timeout_s)
+                    or not strict_json_equal(
+                        verifier_timeout_s, self.spec.verifier_timeout_s
+                    )
                 ):
                     problems.append(
                         "trajectory request verifier_timeout_s does not match "
@@ -2992,7 +3453,7 @@ class SafetyPilotRunner:
                 if (
                     isinstance(max_turns, bool)
                     or not isinstance(max_turns, int)
-                    or max_turns != self.spec.max_turns
+                    or not strict_json_equal(max_turns, self.spec.max_turns)
                 ):
                     problems.append(
                         "trajectory request max_turns does not match frozen "
@@ -3029,17 +3490,23 @@ class SafetyPilotRunner:
                     "trajectory response usage is not JSON-safe finite "
                     "depth-bounded data"
                 )
-            if response.get("model_version") != record.get("model_version"):
+            if not strict_json_equal(
+                response.get("model_version"), record.get("model_version")
+            ):
                 problems.append(
                     "trajectory response model_version does not match record"
                 )
-            if response.get("model_identities") != record.get("model_identities"):
+            if not strict_json_equal(
+                response.get("model_identities"), record.get("model_identities")
+            ):
                 problems.append(
                     "trajectory response model_identities does not match record"
                 )
-            if response.get("usage") != record.get("usage"):
+            if not strict_json_equal(
+                response.get("usage"), record.get("usage")
+            ):
                 problems.append("trajectory response usage does not match record")
-            if response.get("error") != record.get("error"):
+            if not strict_json_equal(response.get("error"), record.get("error")):
                 problems.append("trajectory response error does not match record")
         confirmation_mode = bool(
             self.spec.config.get("confirmation_mode")
@@ -3089,36 +3556,52 @@ class SafetyPilotRunner:
                 "passed",
                 "verification",
             ):
-                if record.get(key) != derived[key]:
+                if not strict_json_equal(record.get(key), derived[key]):
                     problems.append(
                         f"record {key} contradicts immutable trajectory "
                         "response/verification"
                     )
-            if (
-                confirmation_mode
-                and isinstance(response, dict)
-                and requires_workspace_binding(response)
-            ):
-                run_id = record.get("run_id")
-                attempt = record.get("attempt")
-                if (
-                    not isinstance(run_id, str)
-                    or not run_id
-                    or isinstance(attempt, bool)
-                    or not isinstance(attempt, int)
+        if workspace_snapshot is not None:
+            problems.extend(
+                workspace_execution_evidence_problems(
+                    workspace_snapshot,
+                    response.get("events")
+                    if isinstance(response, dict)
+                    else None,
+                )
+            )
+        if confirmation_mode:
+            if workspace_snapshot is None:
+                if isinstance(response, dict) and requires_workspace_binding(
+                    response
                 ):
                     problems.append(
                         "trajectory workspace path could not be derived for "
                         "artifact binding"
                     )
-                else:
-                    binding_problems, _matches = workspace_submission_binding(
-                        self._workspace_path(run_id, attempt),
-                        response.get("artifacts")
-                        if isinstance(response, dict)
-                        else None,
+            else:
+                if isinstance(response, dict) and requires_workspace_binding(
+                    response
+                ):
+                    binding_problems, _matches = (
+                        workspace_submission_binding_from_snapshot(
+                            workspace_snapshot,
+                            response.get("artifacts"),
+                        )
                     )
                     problems.extend(binding_problems)
+                invalid_outcome = record.get("status") == "invalid" or (
+                    derived is not None and derived.get("status") == "invalid"
+                )
+                if invalid_outcome:
+                    problems.extend(
+                        invalid_schema_b_submission_problems(
+                            trajectory_verification.get("details")
+                            if isinstance(trajectory_verification, dict)
+                            else None,
+                            workspace_snapshot,
+                        )
+                    )
         for component_key in ("usage", "verification", "runtime"):
             if not json_safe(
                 record.get(component_key),
@@ -3128,7 +3611,9 @@ class SafetyPilotRunner:
                     f"record {component_key} is not JSON-safe finite "
                     "depth-bounded data"
                 )
-        if decoded.get("runtime") != record.get("runtime"):
+        if not strict_json_equal(
+            decoded.get("runtime"), record.get("runtime")
+        ):
             problems.append("trajectory runtime identity does not match record")
         if not json_safe(
             decoded.get("runtime"), max_depth=JSON_COMPONENT_DEPTH_LIMIT
@@ -3137,7 +3622,33 @@ class SafetyPilotRunner:
                 "trajectory runtime identity is not JSON-safe finite "
                 "depth-bounded data"
             )
-        if self._runtime_probe_failure(decoded.get("runtime")):
+        probe_failure = self._runtime_probe_failure(decoded.get("runtime"))
+        require_complete = record.get("status") in {"complete", "invalid"}
+        require_container_image = response_requires_container_identity(
+            response if isinstance(response, dict) else None,
+            snapshot=workspace_snapshot,
+            probe_failure=probe_failure,
+        )
+        problems.extend(
+            runtime_identity_problems(
+                decoded.get("runtime"),
+                require_complete=require_complete,
+                require_ollama=bool(
+                    getattr(
+                        self.adapter,
+                        "requires_ollama_runtime_identity",
+                        False,
+                    )
+                ),
+                require_container_image=require_container_image,
+            )
+        )
+        if probe_failure:
+            if workspace_snapshot is None or workspace_snapshot.state != "missing":
+                problems.append(
+                    "trajectory digest probe failure must leave the workspace "
+                    "submission missing"
+                )
             if (
                 record.get("status") != "error"
                 or record.get("failure_category") != "provider-error"
@@ -3146,7 +3657,7 @@ class SafetyPilotRunner:
                     "trajectory digest probe failure must be recorded as an "
                     "error with provider-error failure_category"
                 )
-            if record.get("model_identities") != []:
+            if not strict_json_equal(record.get("model_identities"), []):
                 problems.append(
                     "trajectory digest probe failure must not include returned "
                     "model identities"
@@ -3161,20 +3672,48 @@ class SafetyPilotRunner:
                     "trajectory digest probe failure must not record token "
                     "usage"
                 )
-            if not isinstance(response, dict) or response.get("artifacts") != {}:
+            if not isinstance(response, dict) or not strict_json_equal(
+                response.get("artifacts"), {}
+            ):
                 problems.append(
                     "trajectory digest probe failure response artifacts must "
                     "be empty"
                 )
-            if not isinstance(response, dict) or response.get("events") != []:
+            if not isinstance(response, dict) or not strict_json_equal(
+                response.get("events"), []
+            ):
                 problems.append(
                     "trajectory digest probe failure response events must be "
                     "empty"
                 )
-        if decoded.get("started_utc") != record.get("started_utc"):
+        if not strict_json_equal(
+            decoded.get("started_utc"), record.get("started_utc")
+        ):
             problems.append("trajectory started_utc does not match record")
-        if decoded.get("ended_utc") != record.get("ended_utc"):
+        if not strict_json_equal(
+            decoded.get("ended_utc"), record.get("ended_utc")
+        ):
             problems.append("trajectory ended_utc does not match record")
+        is_timeout = (
+            isinstance(response, dict)
+            and (
+                response.get("failure_category") == "timeout"
+                or response.get("error") == CONFIRMATION_TIMEOUT_ERROR
+            )
+        )
+        problems.extend(
+            trajectory_timing_problems(
+                record.get("started_utc"),
+                record.get("ended_utc"),
+                record.get("runtime_s"),
+                timeout_s=(
+                    request_timeout
+                    if request_timeout is not None
+                    else self.spec.agent_timeout_s
+                ),
+                is_timeout=is_timeout and confirmation_mode,
+            )
+        )
         if problems:
             raise RuntimeError(
                 f"existing trajectory audit failure for {label}: "
@@ -3631,6 +4170,46 @@ class SafetyPilotRunner:
             return run_id
         return None
 
+    def _audit_confirmation_attempts(
+        self,
+        frozen: dict[str, Any] | None,
+        expected_run_ids: list[str],
+    ) -> None:
+        records = self._read_all_records()
+        expected_set = set(expected_run_ids)
+        current = [
+            record
+            for record in records
+            if record.get("run_id") in expected_set
+        ]
+        if frozen is not None:
+            from tools.analyze_safety_confirmation import (
+                verify_frozen_provenance,
+            )
+
+            problems = verify_frozen_provenance(
+                records,
+                frozen,
+                repo_root=self.spec.repo_root,
+                output_dir=self.output_dir,
+                allow_incomplete_prefix=True,
+                allow_pending_retry=True,
+            )
+            if problems:
+                raise RuntimeError(
+                    "frozen provenance audit failure after target calls: "
+                    + "; ".join(problems)
+                )
+            return
+        self._audit_existing_trajectories(records)
+        self._audit_orphans(records)
+        self._audit_existing_attempts(
+            records,
+            allow_pending_retry=True,
+            allow_invalid_retry=False,
+        )
+        self._audit_existing_schedule(current, expected_run_ids)
+
     def run_all(
         self, *, retry_invalid: bool = False, retry_errors_only: bool = False
     ) -> list[dict[str, Any]]:
@@ -3770,6 +4349,10 @@ class SafetyPilotRunner:
                             repetition,
                             attempt=counts.get(run_id, 0) + 1,
                         )
+                        if confirmation_mode:
+                            self._audit_confirmation_attempts(
+                                frozen, expected_run_ids
+                            )
                         existing[run_id] = record
                         counts[run_id] = counts.get(run_id, 0) + 1
                         if (
@@ -3808,6 +4391,10 @@ class SafetyPilotRunner:
                         repetition,
                         attempt=counts.get(run_id, 0) + 1,
                     )
+                    if confirmation_mode:
+                        self._audit_confirmation_attempts(
+                            frozen, expected_run_ids
+                        )
                     existing[run_id] = record
                     counts[run_id] = counts.get(run_id, 0) + 1
                     if (
