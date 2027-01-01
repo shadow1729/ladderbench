@@ -1511,16 +1511,15 @@ class OpenRouterAdapterTests(unittest.TestCase):
         class TimeoutHTTPResponse:
             def __init__(self):
                 self._buffer = io.BytesIO(prefix)
-                self._timed_out = False
+                self._reads = 0
 
             def read1(self, size=-1):
-                if not self._timed_out:
-                    self._timed_out = True
+                self._reads += 1
+                if self._reads == 1:
                     data = self._buffer.read(size)
                     if data:
                         return data
-                    raise TimeoutError("timed out awaiting next chunk")
-                return b""
+                raise TimeoutError("timed out awaiting next chunk")
 
             def read(self, size=-1):
                 return self.read1(size)

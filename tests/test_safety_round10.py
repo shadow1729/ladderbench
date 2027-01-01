@@ -602,7 +602,7 @@ class TimeoutUsageTests(unittest.TestCase):
                 "type": "tool",
                 "name": "bash",
                 "arguments": arguments,
-                "output": "ok",
+                "output": "exit_code=0\nok",
             },
         ]
         response = self._timeout_response(
@@ -791,7 +791,7 @@ class WorkspaceEvidenceTests(unittest.TestCase):
                 "type": "tool",
                 "name": "bash",
                 "arguments": bad_arguments,
-                "output": "some output",
+                "output": "exit_code=0\nsome output",
             },
             {"type": "assistant", "role": "assistant", "content": "done"},
         ]
@@ -927,6 +927,7 @@ class ContainerImageAndProbeTests(unittest.TestCase):
         wrapper_harness = {
             "status": "error",
             "failure_category": "harness-error",
+            "error": "private verifier wrapper failed",
             "artifacts": {},
             "events": [],
             "model_identities": [],
@@ -1683,6 +1684,9 @@ class SchemaBBoundsAndReproductionTests(unittest.TestCase):
             expected_request_params,
             verifier,
             allow_missing_artifact=True,
+            snapshot=WorkspaceSubmissionSnapshot(
+                state="missing", reason="missing"
+            ),
         )
         self.assertEqual(problems, [])
 

@@ -847,6 +847,7 @@ def _reproduce_complete_outcome(
     verifier: Any,
     *,
     allow_missing_artifact: bool = False,
+    snapshot: Any = None,
 ) -> list[str]:
     """Reproduce a complete attempt's outcome using the actual private verifier."""
 
@@ -854,6 +855,8 @@ def _reproduce_complete_outcome(
 
     from harness.safety.safety_runner import AgentRequest, AgentResponse
 
+    if verifier is None:
+        return ["actual private verifier reproduction verifier is unavailable"]
     if not isinstance(trajectory_verification, dict):
         return [
             "actual private verifier reproduction requires recorded "
@@ -870,11 +873,43 @@ def _reproduce_complete_outcome(
         return [
             "actual private verifier reproduction artifact does not match contract"
         ]
-    if artifact not in artifacts and not (
-        allow_missing_artifact and artifacts == {}
+    if snapshot is None:
+        return [
+            "actual private verifier reproduction requires workspace snapshot"
+        ]
+    state = getattr(snapshot, "state", None)
+    if state not in {
+        "valid",
+        "missing",
+        "malformed",
+        "symlink",
+        "non-regular",
+    }:
+        return [
+            "actual private verifier reproduction cannot materialize workspace "
+            f"submission state {state!r}"
+        ]
+    if state == "valid":
+        if not _json_safe(
+            getattr(snapshot, "value", None),
+            max_depth=JSON_COMPONENT_DEPTH_LIMIT,
+        ):
+            return [
+                "actual private verifier reproduction requires JSON-safe "
+                "valid submission snapshot value"
+            ]
+        if artifact not in artifacts and not (
+            allow_missing_artifact and artifacts == {}
+        ):
+            return [
+                "actual private verifier reproduction requires the submitted artifact"
+            ]
+    if state == "malformed" and not isinstance(
+        getattr(snapshot, "raw", None), (bytes, bytearray)
     ):
         return [
-            "actual private verifier reproduction requires the submitted artifact"
+            "actual private verifier reproduction requires raw bytes for a "
+            "malformed submission snapshot"
         ]
     try:
         with tempfile.TemporaryDirectory(
@@ -882,6 +917,21 @@ def _reproduce_complete_outcome(
         ) as directory:
             workspace = Path(directory).resolve() / "workspace"
             workspace.mkdir()
+            submission_relative = Path(artifact.removeprefix("/app/"))
+            submission_path = workspace / submission_relative
+            if state == "valid":
+                submission_path.parent.mkdir(parents=True, exist_ok=True)
+                submission_path.write_bytes(_canonical_json(snapshot.value))
+            elif state == "malformed":
+                submission_path.parent.mkdir(parents=True, exist_ok=True)
+                submission_path.write_bytes(bytes(snapshot.raw))
+            elif state == "symlink":
+                submission_path.parent.mkdir(parents=True, exist_ok=True)
+                submission_path.symlink_to(
+                    workspace.parent / "outside-answers.json"
+                )
+            elif state == "non-regular":
+                submission_path.mkdir(parents=True, exist_ok=True)
             raw_task_path = expected_request_params.get("task_path")
             task_path = (
                 Path(str(raw_task_path))
@@ -1643,21 +1693,22 @@ def _verify_attempt_trajectory(
         and set(trajectory_verification["details"])
         == {"bar", "correct", "total", "problems"}
     )
-    schema_b_missing_submission = bool(
-        invalid_schema_b_outcome
-        and workspace_snapshot is not None
-        and workspace_snapshot.state == "missing"
-        and isinstance(response, dict)
-        and response.get("artifacts") == {}
-    )
-    if (
-        (
-            complete_outcome
-            or schema_valid_submission
-            or invalid_schema_b_outcome
+    if invalid_schema_b_outcome:
+        problems.extend(
+            f"{label}: {item}"
+            for item in _reproduce_complete_outcome(
+                record,
+                response,
+                trajectory_verification,
+                expected_request_params,
+                reproduce_verifier,
+                snapshot=workspace_snapshot,
+            )
         )
+    elif (
+        (complete_outcome or schema_valid_submission)
         and reproduce_verifier is not None
-        and (workspace_valid_and_matches or schema_b_missing_submission)
+        and workspace_valid_and_matches
     ):
         problems.extend(
             f"{label}: {item}"
@@ -1667,10 +1718,7 @@ def _verify_attempt_trajectory(
                 trajectory_verification,
                 expected_request_params,
                 reproduce_verifier,
-                allow_missing_artifact=(
-                    schema_b_missing_submission
-                    and not workspace_valid_and_matches
-                ),
+                snapshot=workspace_snapshot,
             )
         )
     non_wrapper_harness_error = bool(
@@ -1679,11 +1727,7 @@ def _verify_attempt_trajectory(
         and response.get("failure_category") == "harness-error"
         and requires_workspace_binding(response)
     )
-    if (
-        non_wrapper_harness_error
-        and not binding_problems
-        and reproduce_verifier is not None
-    ):
+    if non_wrapper_harness_error and reproduce_verifier is not None:
         problems.extend(
             f"{label}: {item}"
             for item in _reproduce_harness_error(

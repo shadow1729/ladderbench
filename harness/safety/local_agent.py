@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 from pathlib import Path
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .openrouter_agent import OpenRouterDockerAdapter
 from .safety_runner import (
+    AgentRequest,
     ProviderError,
     RuntimeDriftError,
     canonical_sha256_digest,
@@ -97,14 +100,24 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         self.model_digest_source = None
         self.model_digest_error = None
 
-    def _probe_model_digest(self) -> str:
+    def _probe_model_digest(self, *, deadline: float | None = None) -> str:
         request = Request(
             self._tags_url(), method="GET", headers=self._headers()
         )
+        if deadline is None:
+            probe_timeout = max(1.0, min(self.request_timeout_s, 30.0))
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.model_digest_error = (
+                    "Ollama /api/tags probe failed or timed out"
+                )
+                raise ProviderError(self.model_digest_error)
+            probe_timeout = max(
+                0.001, min(remaining, self.request_timeout_s, 30.0)
+            )
         try:
-            with urlopen(
-                request, timeout=max(1.0, min(self.request_timeout_s, 30.0))
-            ) as response:
+            with urlopen(request, timeout=probe_timeout) as response:
                 body = response.read()
         except HTTPError as exc:
             self.model_digest_error = f"Ollama /api/tags HTTP {exc.code}"
@@ -187,9 +200,21 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
 
     def run(self, request):
         self._reset_probe()
-        self._probe_model_digest()
+        deadline = None
+        if isinstance(request, AgentRequest):
+            timeout_s = request.timeout_s
+            if (
+                not isinstance(timeout_s, bool)
+                and isinstance(timeout_s, (int, float))
+                and math.isfinite(float(timeout_s))
+                and float(timeout_s) > 0
+            ):
+                deadline = time.monotonic() + float(timeout_s)
+        self._probe_model_digest(deadline=deadline)
         self._check_baseline_digest()
-        return super().run(request)
+        if deadline is None:
+            return super().run(request)
+        return super().run(request, deadline=deadline)
 
     def runtime_identity(self) -> dict:
         identity = super().runtime_identity()
