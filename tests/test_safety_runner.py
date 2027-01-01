@@ -2860,6 +2860,17 @@ class SafetyPilotRunnerTests(unittest.TestCase):
             ),
         ]
         for label, safe_depth, bad_depth, mutate, expected in cases:
+            if label == "usage":
+                usage_errors = (
+                    "trajectory response usage 'extra' must be a finite "
+                    "non-negative number",
+                    "record usage 'extra' must be a finite non-negative number",
+                )
+                with self.subTest(component=label, depth=safe_depth):
+                    audit(mutate, safe_depth, usage_errors)
+                with self.subTest(component=label, depth=bad_depth):
+                    audit(mutate, bad_depth, usage_errors + expected)
+                continue
             with self.subTest(component=label, depth=safe_depth):
                 audit(mutate, safe_depth)
             with self.subTest(component=label, depth=bad_depth):

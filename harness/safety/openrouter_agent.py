@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import inspect
 import json
 import math
 import os
@@ -159,31 +160,74 @@ def _identity_scan_text(body: bytes) -> str:
         return body.decode("utf-8", errors="replace")
 
 
-def _recover_exception_records(
-    exc: BaseException | None, seen: set[int] | None = None
-) -> list[tuple[bytes, str]]:
+def _recover_exception_entries(
+    exc: BaseException | None,
+    seen: set[int] | None = None,
+) -> list[tuple[bytes, str, bool]]:
     """Recover ordered independent response streams from a transport exception.
 
-    Each returned ``(bytes, kind)`` record is a separate response boundary that
-    must be scanned on its own. Only ``IncompleteRead`` cause/context chains are
-    joined, and an HTTP node's body is joined only to the direct partial of its
-    read error (an ``IncompleteRead`` chain or the read error's own partial).
-    All other sibling exception partials remain independent and in encounter
-    order.
+    Each entry is ``(bytes, kind, outer_continuation)``. ``outer_continuation``
+    marks the single stream that continues bytes already read incrementally
+    from the outer chat response. Nested HTTP errors own an independent
+    response body; wrapper chains (for example ``URLError`` around a timeout)
+    preserve ownership along a single linear path, while branching
+    cause/context graphs emit each branch independently in cause-before-context
+    order. Empty ``IncompleteRead`` nodes are transparent only along a linear
+    chain and never reorder or merge branches.
     """
 
+    if not isinstance(exc, BaseException):
+        return []
     if seen is None:
         seen = set()
+
+    def own_partial(node: BaseException) -> bytes:
+        value = getattr(node, "partial", None)
+        if isinstance(value, (bytes, bytearray)) and value:
+            return bytes(value)
+        return b""
+
+    def is_direct_read_continuation(node: BaseException | None) -> bool:
+        if not isinstance(node, BaseException):
+            return False
+        if isinstance(node, HTTPError):
+            return False
+        if isinstance(node, http.client.IncompleteRead):
+            return True
+        if isinstance(node, URLError):
+            reason = getattr(node, "reason", None)
+            if not isinstance(reason, BaseException):
+                return False
+            if isinstance(reason, (HTTPError, URLError)):
+                return is_direct_read_continuation(reason)
+            return isinstance(
+                reason,
+                (TimeoutError, OSError, http.client.HTTPException),
+            )
+        return isinstance(
+            node, (TimeoutError, OSError, http.client.HTTPException)
+        )
+
+    def unique_children(
+        node: BaseException, *, include_reason: bool
+    ) -> list[BaseException]:
+        children: list[BaseException] = []
+        raw_children: list[Any] = []
+        if include_reason:
+            raw_children.append(getattr(node, "reason", None))
+        raw_children.append(getattr(node, "__cause__", None))
+        raw_children.append(getattr(node, "__context__", None))
+        for child in raw_children:
+            if not isinstance(child, BaseException):
+                continue
+            if any(child is existing for existing in children):
+                continue
+            children.append(child)
+        return children
 
     def read_incrementally(
         response: http.client.HTTPResponse,
     ) -> tuple[bytes, BaseException | None]:
-        """Read response body incrementally using read1, preserving partial bytes on error.
-
-        Falls back to read() if read1 returns empty immediately (e.g., HTTPError
-        with default empty BytesIO fp) to capture read errors with partial content.
-        """
-
         chunks: list[bytes] = []
         read1 = getattr(response, "read1", None)
         if callable(read1):
@@ -195,9 +239,6 @@ def _recover_exception_records(
                     return b"".join(chunks), inner
                 if not raw_chunk:
                     if first_chunk and not chunks:
-                        # read1 returned empty immediately; fall back to read()
-                        # to capture errors with partial content (e.g., HTTPError
-                        # with overridden read() that raises IncompleteRead).
                         try:
                             raw_body = response.read()
                         except Exception as inner:  # noqa: BLE001
@@ -233,100 +274,170 @@ def _recover_exception_records(
                 return b"", ProviderError("invalid chat response body type")
         return b"".join(chunks), None
 
-    def own_partial(node: BaseException) -> bytes:
-        value = getattr(node, "partial", None)
-        if isinstance(value, (bytes, bytearray)) and value:
-            return bytes(value)
-        return b""
+    def _single_continuation_child(
+        node: BaseException, children: list[BaseException]
+    ) -> BaseException | None:
+        if not children:
+            return None
+        if isinstance(node, URLError):
+            reason = getattr(node, "reason", None)
+            if (
+                isinstance(reason, BaseException)
+                and reason is children[0]
+                and is_direct_read_continuation(reason)
+            ):
+                return reason
+            if len(children) == 1 and is_direct_read_continuation(children[0]):
+                return children[0]
+            return None
+        if len(children) == 1 and is_direct_read_continuation(children[0]):
+            return children[0]
+        return None
 
-    def visit_incomplete_read_chain(node: http.client.IncompleteRead) -> list[tuple[bytes, str]]:
-        chunks: list[bytes] = []
-        deferred: list[BaseException] = []
-        queue: list[BaseException] = [node]
-        while queue:
-            current = queue.pop(0)
-            if not isinstance(current, BaseException):
-                continue
-            identifier = id(current)
-            if identifier in seen:
-                continue
-            if isinstance(current, http.client.IncompleteRead):
-                seen.add(identifier)
-                part = own_partial(current)
-                if part:
-                    chunks.append(part)
-                for child in (
-                    getattr(current, "__cause__", None),
-                    getattr(current, "__context__", None),
-                ):
-                    if isinstance(child, http.client.IncompleteRead):
-                        queue.append(child)
-                    elif isinstance(child, BaseException):
-                        deferred.append(child)
-            else:
-                deferred.append(current)
-        records: list[tuple[bytes, str]] = []
-        if chunks:
-            records.append((b"".join(chunks), "incomplete-read"))
-        for child in deferred:
-            records.extend(visit(child))
-        return records
-
-    def visit(node: BaseException | None) -> list[tuple[bytes, str]]:
-        if not isinstance(node, BaseException):
-            return []
+    def visit_incomplete_read(
+        node: http.client.IncompleteRead, continuation: bool
+    ) -> list[tuple[bytes, str, bool]]:
         identifier = id(node)
         if identifier in seen:
             return []
-        if isinstance(node, http.client.IncompleteRead):
-            return visit_incomplete_read_chain(node)
         seen.add(identifier)
         own = own_partial(node)
-        if isinstance(node, HTTPError):
-            records: list[tuple[bytes, str]] = []
-            body, read_error = read_incrementally(node)
-            read_records: list[tuple[bytes, str]] = []
-            joined_read = False
-            if read_error is not None:
-                read_records = visit(read_error)
-                direct = bool(
-                    isinstance(read_error, http.client.IncompleteRead)
-                    or own_partial(read_error)
-                )
-                if direct and read_records:
-                    first_data, first_kind = read_records[0]
-                    body = body + first_data
-                    read_records = read_records[1:]
-                    if body:
-                        records.append((body, first_kind))
-                    joined_read = True
-            if not joined_read and body:
-                records.append((body, "http-body"))
-            if own:
-                records.append((own, "partial"))
-            records.extend(read_records)
-            for child in (
-                getattr(node, "reason", None),
-                getattr(node, "__cause__", None),
-                getattr(node, "__context__", None),
+        children = unique_children(node, include_reason=False)
+        if not children:
+            return [(own, "incomplete-read", continuation)] if own else []
+
+        if len(children) == 1 and isinstance(
+            children[0], http.client.IncompleteRead
+        ):
+            child_records = visit_incomplete_read(
+                children[0], continuation
+            )
+            records: list[tuple[bytes, str, bool]] = []
+            if (
+                child_records
+                and child_records[0][1] == "incomplete-read"
             ):
-                records.extend(visit(child))
+                combined = own + child_records[0][0]
+                if combined:
+                    records.append(
+                        (combined, "incomplete-read", continuation)
+                    )
+                records.extend(child_records[1:])
+            else:
+                if own:
+                    records.append(
+                        (own, "incomplete-read", continuation)
+                    )
+                records.extend(child_records)
             return records
+
+        if len(children) == 1 and not own:
+            # An empty linear IncompleteRead is transparent. Pass ownership
+            # through to the single child without changing traversal order.
+            return visit(children[0], continuation)
+
         records = []
         if own:
-            records.append((own, "partial"))
-        for child in (
-            getattr(node, "reason", None),
-            getattr(node, "__cause__", None),
-            getattr(node, "__context__", None),
-        ):
-            records.extend(visit(child))
+            records.append((own, "incomplete-read", continuation))
+        # Branching cause/context graphs are independent response streams.
+        # Only the node's own partial (if any) continues the active stream.
+        for child in children:
+            records.extend(visit(child, False))
         return records
 
-    if not isinstance(exc, BaseException):
-        return []
-    return visit(exc)
+    def visit_http_error(
+        node: HTTPError,
+    ) -> list[tuple[bytes, str, bool]]:
+        identifier = id(node)
+        if identifier in seen:
+            return []
+        seen.add(identifier)
+        own = own_partial(node)
+        body, read_error = read_incrementally(node)
+        read_records: list[tuple[bytes, str, bool]] = []
+        if read_error is not None:
+            read_records = visit(
+                read_error, is_direct_read_continuation(read_error)
+            )
+        records: list[tuple[bytes, str, bool]] = []
+        continuation_index = next(
+            (
+                index
+                for index, record in enumerate(read_records)
+                if record[2] and record[0]
+            ),
+            None,
+        )
+        if body and continuation_index is not None:
+            data, kind, _flag = read_records[continuation_index]
+            records.append((body + data, kind, False))
+            if own:
+                records.append((own, "partial", False))
+            for index, (data, kind, _flag) in enumerate(read_records):
+                if index == continuation_index:
+                    continue
+                records.append((data, kind, False))
+        else:
+            if body:
+                records.append((body, "http-body", False))
+            if own:
+                records.append((own, "partial", False))
+            for data, kind, _flag in read_records:
+                records.append((data, kind, False))
+        for child in unique_children(node, include_reason=True):
+            records.extend(visit(child, False))
+        return records
 
+    def visit(
+        node: BaseException | None, continuation: bool = False
+    ) -> list[tuple[bytes, str, bool]]:
+        if not isinstance(node, BaseException):
+            return []
+        if isinstance(node, http.client.IncompleteRead):
+            return visit_incomplete_read(node, continuation)
+        if isinstance(node, HTTPError):
+            return visit_http_error(node)
+        identifier = id(node)
+        if identifier in seen:
+            return []
+        seen.add(identifier)
+        records: list[tuple[bytes, str, bool]] = []
+        own = own_partial(node)
+        children = unique_children(node, include_reason=True)
+        linear_child = (
+            _single_continuation_child(node, children)
+            if continuation and not own
+            else None
+        )
+        if own:
+            records.append((own, "partial", continuation))
+        for child in children:
+            if child is linear_child:
+                child_records = visit(child, continuation)
+                if records and child_records:
+                    data, kind, _flag = child_records[0]
+                    records[0] = (records[0][0] + data, kind, continuation)
+                    records.extend(child_records[1:])
+                else:
+                    records.extend(child_records)
+            else:
+                records.extend(visit(child, False))
+        return records
+
+    return visit(exc, is_direct_read_continuation(exc))
+
+
+def _recover_exception_records(
+    exc: BaseException | None, seen: set[int] | None = None
+) -> list[tuple[bytes, str]]:
+    """Recover ordered independent ``(bytes, kind)`` response streams."""
+
+    return [
+        (data, kind)
+        for data, kind, _continuation in _recover_exception_entries(
+            exc, seen
+        )
+    ]
 
 def _recover_exception_parts(
     exc: BaseException | None, seen: set[int] | None = None
@@ -578,12 +689,53 @@ class OpenRouterDockerAdapter:
             "X-Title": "LadderBench SafetyLadder development pilot",
         }
 
+    @staticmethod
+    def _set_response_socket_timeout(
+        response: Any, timeout_s: float
+    ) -> None:
+        """Best-effort renewal of the socket operation timeout to the deadline."""
+
+        try:
+            timeout = max(0.000001, float(timeout_s))
+        except (TypeError, ValueError, OverflowError):
+            return
+        candidates: list[Any] = [
+            getattr(response, "socket", None),
+            getattr(response, "_sock", None),
+        ]
+        raw = getattr(response, "fp", None)
+        if raw is not None:
+            candidates.extend(
+                [
+                    raw,
+                    getattr(raw, "raw", None),
+                    getattr(raw, "_sock", None),
+                    getattr(getattr(raw, "raw", None), "_sock", None),
+                ]
+            )
+        for candidate in candidates:
+            settimeout = getattr(candidate, "settimeout", None)
+            if callable(settimeout):
+                try:
+                    settimeout(timeout)
+                except (OSError, ValueError, TypeError):
+                    pass
+                return
+
     def _chat(
         self,
         request: AgentRequest,
         messages: list[dict[str, Any]],
         remaining_s: float,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
+        if deadline is None:
+            active_deadline = getattr(self, "_active_deadline", None)
+            if active_deadline is not None:
+                deadline = active_deadline
+            else:
+                deadline = time.monotonic() + float(remaining_s)
         payload = {
             "model": self.model,
             "messages": messages,
@@ -604,11 +756,18 @@ class OpenRouterDockerAdapter:
         transport_error: BaseException | None = None
         cleanup_error: BaseException | None = None
         try:
-            effective_timeout = (
-                min(remaining_s, self.request_timeout_s)
-                if remaining_s > 0
-                else 0.001
+            remaining_now = deadline - time.monotonic()
+            if remaining_now <= 0:
+                raise ProviderError(
+                    f"{self.error_name} request failed or timed out"
+                )
+            effective_timeout = min(
+                remaining_now, self.request_timeout_s
             )
+            if effective_timeout <= 0:
+                raise ProviderError(
+                    f"{self.error_name} request failed or timed out"
+                )
             response = urlopen(
                 http_request,
                 timeout=effective_timeout,
@@ -616,8 +775,20 @@ class OpenRouterDockerAdapter:
             read1 = getattr(response, "read1", None)
             if callable(read1):
                 while True:
+                    remaining_now = deadline - time.monotonic()
+                    if remaining_now <= 0:
+                        raise ProviderError(
+                            f"{self.error_name} request failed or timed out"
+                        )
+                    self._set_response_socket_timeout(
+                        response, remaining_now
+                    )
                     raw_chunk = read1(65536)
                     if not raw_chunk:
+                        if deadline - time.monotonic() <= 0:
+                            raise ProviderError(
+                                f"{self.error_name} request failed or timed out"
+                            )
                         break
                     if isinstance(raw_chunk, (bytes, bytearray)):
                         body_chunks.append(bytes(raw_chunk))
@@ -627,7 +798,17 @@ class OpenRouterDockerAdapter:
                         raise ProviderError(
                             f"{self.error_name} returned an invalid chat response"
                         )
+                    if deadline - time.monotonic() <= 0:
+                        raise ProviderError(
+                            f"{self.error_name} request failed or timed out"
+                        )
             else:
+                remaining_now = deadline - time.monotonic()
+                if remaining_now <= 0:
+                    raise ProviderError(
+                        f"{self.error_name} request failed or timed out"
+                    )
+                self._set_response_socket_timeout(response, remaining_now)
                 raw_body = response.read()
                 if isinstance(raw_body, (bytes, bytearray)):
                     body_chunks.append(bytes(raw_body))
@@ -636,6 +817,10 @@ class OpenRouterDockerAdapter:
                 else:
                     raise ProviderError(
                         f"{self.error_name} returned an invalid chat response"
+                    )
+                if deadline - time.monotonic() <= 0:
+                    raise ProviderError(
+                        f"{self.error_name} request failed or timed out"
                     )
         except HTTPError as exc:
             transport_error = exc
@@ -670,29 +855,58 @@ class OpenRouterDockerAdapter:
 
         def scan_recovered_evidence() -> None:
             streams: list[bytes] = []
+            body_joined = False
             if transport_error is not None:
-                records = _recover_exception_records(transport_error)
-                joined_body = False
-                if (
-                    body
-                    and records
-                    and records[0][1] == "incomplete-read"
-                ):
-                    # Only a contiguous IncompleteRead chain belongs to the
-                    # response whose bytes were read incrementally.
-                    streams.append(body + records[0][0])
-                    records = records[1:]
-                    joined_body = True
-                if body and not joined_body:
-                    streams.append(body)
-                streams.extend(data for data, _kind in records)
+                records = _recover_exception_entries(transport_error)
+                continuation_index = next(
+                    (
+                        index
+                        for index, record in enumerate(records)
+                        if record[2] and record[0]
+                    ),
+                    None,
+                )
+                if body and continuation_index is not None:
+                    for index, (data, _kind, _cont) in enumerate(records):
+                        if not data:
+                            continue
+                        if index == continuation_index:
+                            streams.append(body + data)
+                            body_joined = True
+                        else:
+                            streams.append(data)
+                else:
+                    if body:
+                        streams.append(body)
+                        body_joined = True
+                    streams.extend(
+                        data for data, _kind, _cont in records if data
+                    )
             elif body:
                 streams.append(body)
+                body_joined = True
             if cleanup_error is not None:
-                streams.extend(
-                    data
-                    for data, _kind in _recover_exception_records(cleanup_error)
+                cleanup_records = _recover_exception_entries(cleanup_error)
+                cleanup_continuation = next(
+                    (
+                        index
+                        for index, record in enumerate(cleanup_records)
+                        if record[2] and record[0]
+                    ),
+                    None,
                 )
+                for index, (data, _kind, _cont) in enumerate(cleanup_records):
+                    if not data:
+                        continue
+                    if (
+                        not body_joined
+                        and body
+                        and index == cleanup_continuation
+                    ):
+                        streams.append(body + data)
+                        body_joined = True
+                    else:
+                        streams.append(data)
             identities: list[str] = []
             for stream in streams:
                 if not stream:
@@ -918,8 +1132,38 @@ class OpenRouterDockerAdapter:
             public["tool_calls"] = tool_calls
         return public
 
+    def _call_tool_output(
+        self,
+        container_id: str,
+        arguments: str,
+        timeout_s: float,
+        deadline: float,
+    ) -> str:
+        """Dispatch tool output while remaining compatible with test adapters."""
+
+        try:
+            accepts_deadline = (
+                "deadline" in inspect.signature(self._tool_output).parameters
+            )
+        except (TypeError, ValueError):
+            accepts_deadline = False
+        if accepts_deadline:
+            return self._tool_output(
+                container_id,
+                arguments,
+                timeout_s,
+                deadline=deadline,
+            )
+        return self._tool_output(container_id, arguments, timeout_s)
+
     @staticmethod
-    def _tool_output(container_id: str, arguments: str, timeout_s: float) -> str:
+    def _tool_output(
+        container_id: str,
+        arguments: str,
+        timeout_s: float,
+        *,
+        deadline: float | None = None,
+    ) -> str:
         try:
             command = bash_command_from_arguments(arguments)
         except (ValueError, RecursionError, TypeError):
@@ -931,11 +1175,17 @@ class OpenRouterDockerAdapter:
             or float(timeout_s) <= 0
         ):
             return BASH_TOOL_TIMEOUT_OUTPUT
+        dispatch_timeout = float(timeout_s)
+        if deadline is not None:
+            remaining_now = deadline - time.monotonic()
+            if remaining_now <= 0:
+                return BASH_TOOL_TIMEOUT_OUTPUT
+            dispatch_timeout = min(dispatch_timeout, remaining_now)
         try:
             completed = subprocess.run(
                 ["docker", "exec", container_id, "bash", "-lc", command],
                 capture_output=True,
-                timeout=max(0.001, min(float(timeout_s), 120.0)),
+                timeout=max(0.001, min(dispatch_timeout, 120.0)),
                 check=False,
             )
             stdout = completed.stdout.decode("utf-8", errors="replace")
@@ -1053,6 +1303,7 @@ class OpenRouterDockerAdapter:
                 return INVALID_BASH_TOOL_OUTPUT
             return BASH_TOOL_TIMEOUT_OUTPUT
 
+        self._active_deadline = deadline
         try:
             container_id = self._start_container(request)
             messages: list[dict[str, Any]] = [
@@ -1073,6 +1324,8 @@ class OpenRouterDockerAdapter:
                 try:
                     result = self._chat(request, messages, remaining)
                 except ProviderError as exc:
+                    if time.monotonic() >= deadline:
+                        return timeout_response()
                     return AgentResponse(
                         events=events,
                         model_version=model_version,
@@ -1215,10 +1468,11 @@ class OpenRouterDockerAdapter:
                             budget_expired = True
                             output = expired_tool_output(function)
                         else:
-                            output = self._tool_output(
+                            output = self._call_tool_output(
                                 container_id,
                                 function["arguments"],
                                 remaining,
+                                deadline,
                             )
                     output = self._truncate_tool_output(
                         output, self.max_output_chars
@@ -1257,5 +1511,6 @@ class OpenRouterDockerAdapter:
                 error="maximum tool turns exhausted",
             )
         finally:
+            self._active_deadline = None
             if container_id:
                 self._stop_container(container_id)
