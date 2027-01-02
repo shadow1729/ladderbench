@@ -341,10 +341,18 @@ class RetryClassificationEvidenceTests(unittest.TestCase):
 
     def test_unrecognized_bash_output_is_contradiction_and_not_evidence(self):
         arguments = json.dumps({"command": "echo ok"})
+        _evidence_value = _synthetic_submission(200)
         snapshot = WorkspaceSubmissionSnapshot(
             state="valid",
             reason="valid",
-            value=_synthetic_submission(200),
+            value=_evidence_value,
+            raw=json.dumps(
+                _evidence_value,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("ascii"),
+            location="answers",
         )
 
         def events_with(output):
@@ -478,7 +486,7 @@ class DeadlineAndToolEvidenceTests(unittest.TestCase):
                 ) as urlopen_mock,
                 patch(
                     "harness.safety.local_agent.time.monotonic",
-                    side_effect=[0.0, 0.0, 11.0],
+                    side_effect=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11.0],
                 ),
             ):
                 response = adapter.run(
@@ -500,7 +508,7 @@ class DeadlineAndToolEvidenceTests(unittest.TestCase):
                 ) as urlopen_mock,
                 patch(
                     "harness.safety.local_agent.time.monotonic",
-                    side_effect=[0.0, 0.0],
+                    return_value=0.0,
                 ),
                 patch.object(
                     OpenRouterDockerAdapter, "run", return_value=sentinel
@@ -753,6 +761,7 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
             "artifact_valid": False,
             "failure_category": "invalid-artifact",
             "usage": {},
+            "workspace": "/recorded/workspace",
             "verification": verification["details"],
         }
         for key in (
@@ -900,7 +909,11 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
             (
                 "valid",
                 WorkspaceSubmissionSnapshot(
-                    state="valid", reason="valid", value=submission
+                    state="valid",
+                    reason="valid",
+                    value=submission,
+                    raw=canonical_submission,
+                    location="answers",
                 ),
                 {ARTIFACT: submission},
                 self._schema_b(0, ["valid schema rejected by fake verifier"]),
@@ -911,7 +924,9 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
             ),
             (
                 "missing",
-                WorkspaceSubmissionSnapshot(state="missing", reason="missing"),
+                WorkspaceSubmissionSnapshot(
+                    state="missing", reason="missing", location="results"
+                ),
                 {},
                 self._schema_b(0, ["missing submission"]),
                 False,
@@ -922,7 +937,10 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
             (
                 "malformed",
                 WorkspaceSubmissionSnapshot(
-                    state="malformed", reason="invalid JSON", raw=malformed
+                    state="malformed",
+                    reason="invalid JSON",
+                    raw=malformed,
+                    location="answers",
                 ),
                 {},
                 self._schema_b(0, ["malformed submission bytes"]),
@@ -957,7 +975,9 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
             EXPECTED,
             StateVerifier(),
             snapshot=WorkspaceSubmissionSnapshot(
-                state="malformed", reason="invalid JSON"
+                state="malformed",
+                reason="invalid JSON",
+                location="answers",
             ),
         )
         self.assertIn(
@@ -992,7 +1012,9 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
             self._schema_b(0, ["unsafe"]),
             unsafe_expected,
             StateVerifier(),
-            snapshot=WorkspaceSubmissionSnapshot(state="missing", reason="missing"),
+            snapshot=WorkspaceSubmissionSnapshot(
+                state="missing", reason="missing", location="results"
+            ),
         )
         self.assertIn(
             "actual private verifier reproduction artifact does not match contract",
@@ -1021,7 +1043,7 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
         ):
             with self.subTest(state=state):
                 snapshot = WorkspaceSubmissionSnapshot(
-                    state=state, reason=state
+                    state=state, reason=state, location="answers"
                 )
                 schema_a = {
                     "score": 0.0,

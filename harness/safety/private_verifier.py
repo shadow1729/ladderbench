@@ -74,6 +74,18 @@ class SubprocessJsonVerifier:
                 f"{self.artifact}: submission path contains a symbolic link"
             )
         try:
+            parent = submission.parent
+            if parent.exists() and not parent.is_dir():
+                return self._invalid_artifact(
+                    f"{self.artifact}: submission could not be materialized "
+                    "(parent path is not a directory)"
+                )
+        except OSError as exc:
+            return self._invalid_artifact(
+                f"{self.artifact}: submission could not be materialized "
+                f"({type(exc).__name__})"
+            )
+        try:
             exists = submission.exists()
             if exists and (submission.is_symlink() or not submission.is_file()):
                 return self._invalid_artifact(

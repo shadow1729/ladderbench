@@ -327,6 +327,19 @@ def _write_trajectory(
     workspace_submission = workspace / "results" / "answers.json"
     if workspace_submission.is_symlink() or workspace_submission.is_file():
         workspace_submission.unlink()
+    runtime = record.get("runtime")
+    if (
+        record.get("status") == "error"
+        and isinstance(runtime, dict)
+        and runtime.get("model_digest") is None
+        and runtime.get("model_digest_source") is None
+        and isinstance(runtime.get("model_digest_error"), str)
+        and runtime.get("model_digest_error")
+    ):
+        try:
+            (workspace / "results").rmdir()
+        except OSError:
+            pass
     relative = Path("trajectories") / f"{run_id}-attempt-{attempt}.json"
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / relative
@@ -2580,7 +2593,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                             "metric": None,
                             "direction": None,
                             "passed": None,
-                            "error": "probe failed",
+                            "error": "Ollama /api/tags probe failed or timed out",
                             "model_version": None,
                             "model_identities": [],
                             "verification": {},
@@ -2703,7 +2716,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     "metric": None,
                     "direction": None,
                     "passed": None,
-                    "error": "offline",
+                    "error": "Ollama /api/tags probe failed or timed out",
                     "model_version": None,
                     "model_identities": [],
                     "runtime": probe_identity,
@@ -2906,7 +2919,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     "metric": None,
                     "direction": None,
                     "passed": None,
-                    "error": "probe failed",
+                    "error": "Ollama /api/tags probe failed or timed out",
                     "model_version": None,
                     "model_identities": ["other-model"],
                     "runtime": probe_identity,
@@ -2945,7 +2958,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     "metric": None,
                     "direction": None,
                     "passed": None,
-                    "error": "probe failed",
+                    "error": "Ollama /api/tags probe failed or timed out",
                     "model_version": "other-model-v9",
                     "model_identities": [],
                     "runtime": probe_identity,
@@ -2983,7 +2996,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     "metric": None,
                     "direction": None,
                     "passed": None,
-                    "error": "probe failed",
+                    "error": "Ollama /api/tags probe failed or timed out",
                     "model_version": None,
                     "model_identities": [],
                     "runtime": probe_identity,
@@ -3019,7 +3032,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                 "metric": None,
                 "direction": None,
                 "passed": None,
-                "error": "probe failed",
+                "error": "Ollama /api/tags probe failed or timed out",
                 "model_version": None,
                 "model_identities": [],
                 "runtime": probe_identity,
@@ -3870,6 +3883,7 @@ class SafetyConfirmationTests(unittest.TestCase):
             "attempt": 1,
             "model": "gemma4:12b",
             "temperature": 0.0,
+            "workspace": "/recorded/workspace",
             "model_version": "gemma4:12b",
             "model_identities": ["gemma4:12b"],
             "status": "complete",
@@ -3879,6 +3893,7 @@ class SafetyConfirmationTests(unittest.TestCase):
         }
         expected_request_params = {
             "task_path": str(ROOT / "results/safety/confirmation-v0.1.0/task"),
+            "task_path_mode": "exact",
             "artifacts": [artifact],
             "timeout_s": 3600.0,
             "verifier_timeout_s": 600.0,
@@ -3954,7 +3969,16 @@ class SafetyConfirmationTests(unittest.TestCase):
                     expected_request_params,
                     verifier,
                     snapshot=WorkspaceSubmissionSnapshot(
-                        state="valid", reason="valid", value=submission
+                        state="valid",
+                        reason="valid",
+                        value=submission,
+                        raw=json.dumps(
+                            submission,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=True,
+                        ).encode("ascii"),
+                        location="answers",
                     ),
                 )
                 if not expected_problems:
@@ -3971,7 +3995,7 @@ class SafetyConfirmationTests(unittest.TestCase):
             expected_request_params,
             verifier,
             snapshot=WorkspaceSubmissionSnapshot(
-                state="missing", reason="missing"
+                state="missing", reason="missing", location="results"
             ),
         )
         self.assertTrue(
@@ -3985,7 +4009,11 @@ class SafetyConfirmationTests(unittest.TestCase):
             expected_request_params,
             verifier,
             snapshot=WorkspaceSubmissionSnapshot(
-                state="valid", reason="valid", value=[1, 2, 3]
+                state="valid",
+                reason="valid",
+                value=[1, 2, 3],
+                raw=b"[1,2,3]",
+                location="answers",
             ),
         )
         self.assertTrue(

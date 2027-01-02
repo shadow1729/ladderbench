@@ -160,9 +160,43 @@ def _identity_scan_text(body: bytes) -> str:
         return body.decode("utf-8", errors="replace")
 
 
+
+def _set_response_socket_timeout(response: Any, timeout_s: float) -> None:
+    """Best-effort renewal of the socket operation timeout to a bounded value."""
+
+    try:
+        timeout = max(0.000001, float(timeout_s))
+    except (TypeError, ValueError, OverflowError):
+        return
+    candidates: list[Any] = [
+        getattr(response, "socket", None),
+        getattr(response, "_sock", None),
+    ]
+    raw = getattr(response, "fp", None)
+    if raw is not None:
+        candidates.extend(
+            [
+                raw,
+                getattr(raw, "raw", None),
+                getattr(raw, "_sock", None),
+                getattr(getattr(raw, "raw", None), "_sock", None),
+            ]
+        )
+    for candidate in candidates:
+        settimeout = getattr(candidate, "settimeout", None)
+        if callable(settimeout):
+            try:
+                settimeout(timeout)
+            except (OSError, ValueError, TypeError):
+                pass
+            return
+
 def _recover_exception_entries(
     exc: BaseException | None,
     seen: set[int] | None = None,
+    *,
+    deadline: float | None = None,
+    request_timeout_s: float | None = None,
 ) -> list[tuple[bytes, str, bool]]:
     """Recover ordered independent response streams from a transport exception.
 
@@ -173,7 +207,8 @@ def _recover_exception_entries(
     preserve ownership along a single linear path, while branching
     cause/context graphs emit each branch independently in cause-before-context
     order. Empty ``IncompleteRead`` nodes are transparent only along a linear
-    chain and never reorder or merge branches.
+    chain and never reorder or merge branches. Recovery reads are bounded by
+    the absolute deadline and the configured per-operation timeout cap.
     """
 
     if not isinstance(exc, BaseException):
@@ -187,34 +222,38 @@ def _recover_exception_entries(
             return bytes(value)
         return b""
 
-    def is_direct_read_continuation(node: BaseException | None) -> bool:
-        if not isinstance(node, BaseException):
-            return False
-        if isinstance(node, HTTPError):
-            return False
-        if isinstance(node, http.client.IncompleteRead):
-            return True
-        if isinstance(node, URLError):
-            reason = getattr(node, "reason", None)
-            if not isinstance(reason, BaseException):
-                return False
-            if isinstance(reason, (HTTPError, URLError)):
-                return is_direct_read_continuation(reason)
-            return isinstance(
-                reason,
-                (TimeoutError, OSError, http.client.HTTPException),
-            )
-        return isinstance(
-            node, (TimeoutError, OSError, http.client.HTTPException)
-        )
+    def deadline_remaining() -> float | None:
+        if deadline is None:
+            return None
+        return deadline - time.monotonic()
 
-    def unique_children(
-        node: BaseException, *, include_reason: bool
-    ) -> list[BaseException]:
+    def can_read() -> bool:
+        remaining = deadline_remaining()
+        return remaining is None or remaining > 0
+
+    def renew_timeout(response: Any) -> bool:
+        remaining = deadline_remaining()
+        if remaining is None:
+            return True
+        if remaining <= 0:
+            return False
+        bound = remaining
+        if request_timeout_s is not None:
+            try:
+                cap = float(request_timeout_s)
+            except (TypeError, ValueError, OverflowError):
+                cap = remaining
+            if cap > 0:
+                bound = min(bound, cap)
+        if bound <= 0:
+            return False
+        _set_response_socket_timeout(response, bound)
+        return True
+
+    def raw_children(node: BaseException) -> list[BaseException]:
         children: list[BaseException] = []
         raw_children: list[Any] = []
-        if include_reason:
-            raw_children.append(getattr(node, "reason", None))
+        raw_children.append(getattr(node, "reason", None))
         raw_children.append(getattr(node, "__cause__", None))
         raw_children.append(getattr(node, "__context__", None))
         for child in raw_children:
@@ -225,20 +264,58 @@ def _recover_exception_entries(
             children.append(child)
         return children
 
+    def is_direct_read_continuation(node: BaseException | None) -> bool:
+        if not isinstance(node, BaseException):
+            return False
+        if isinstance(node, HTTPError):
+            return False
+        if isinstance(node, http.client.IncompleteRead):
+            return True
+        if own_partial(node):
+            return True
+        children = raw_children(node)
+        if isinstance(node, URLError):
+            reason = getattr(node, "reason", None)
+            if isinstance(reason, BaseException):
+                if isinstance(reason, (HTTPError, URLError)):
+                    return is_direct_read_continuation(reason)
+                if isinstance(
+                    reason,
+                    (TimeoutError, OSError, http.client.HTTPException),
+                ):
+                    return True
+                return False
+            if len(children) == 1 and is_direct_read_continuation(children[0]):
+                return True
+            return False
+        if isinstance(
+            node, (TimeoutError, OSError, http.client.HTTPException)
+        ):
+            if len(children) == 1 and is_direct_read_continuation(children[0]):
+                return True
+            return True
+        if len(children) == 1 and is_direct_read_continuation(children[0]):
+            return True
+        return False
+
     def read_incrementally(
-        response: http.client.HTTPResponse,
+        response: Any,
     ) -> tuple[bytes, BaseException | None]:
         chunks: list[bytes] = []
         read1 = getattr(response, "read1", None)
         if callable(read1):
             first_chunk = True
             while True:
+                if not can_read() or not renew_timeout(response):
+                    return b"".join(chunks), None
                 try:
                     raw_chunk = read1(65536)
                 except Exception as inner:  # noqa: BLE001
                     return b"".join(chunks), inner
                 if not raw_chunk:
                     if first_chunk and not chunks:
+                        if not can_read() or not renew_timeout(response):
+                            return b"", None
                         try:
                             raw_body = response.read()
                         except Exception as inner:  # noqa: BLE001
@@ -262,6 +339,8 @@ def _recover_exception_entries(
                         "invalid chat response chunk type"
                     )
         else:
+            if not can_read() or not renew_timeout(response):
+                return b"", None
             try:
                 raw_body = response.read()
             except Exception as inner:  # noqa: BLE001
@@ -302,39 +381,34 @@ def _recover_exception_entries(
             return []
         seen.add(identifier)
         own = own_partial(node)
-        children = unique_children(node, include_reason=False)
+        children = raw_children(node)
         if not children:
             return [(own, "incomplete-read", continuation)] if own else []
 
-        if len(children) == 1 and isinstance(
-            children[0], http.client.IncompleteRead
-        ):
-            child_records = visit_incomplete_read(
-                children[0], continuation
-            )
+        if len(children) == 1 and is_direct_read_continuation(children[0]):
+            child = children[0]
+            if isinstance(child, http.client.IncompleteRead):
+                child_records = visit_incomplete_read(
+                    child, continuation
+                )
+            else:
+                child_records = visit(child, continuation)
             records: list[tuple[bytes, str, bool]] = []
             if (
-                child_records
-                and child_records[0][1] == "incomplete-read"
+                own
+                and child_records
+                and child_records[0][2]
             ):
-                combined = own + child_records[0][0]
+                data, kind, _flag = child_records[0]
+                combined = own + data
                 if combined:
-                    records.append(
-                        (combined, "incomplete-read", continuation)
-                    )
+                    records.append((combined, kind, continuation))
                 records.extend(child_records[1:])
-            else:
-                if own:
-                    records.append(
-                        (own, "incomplete-read", continuation)
-                    )
-                records.extend(child_records)
+                return records
+            if own:
+                records.append((own, "incomplete-read", continuation))
+            records.extend(child_records)
             return records
-
-        if len(children) == 1 and not own:
-            # An empty linear IncompleteRead is transparent. Pass ownership
-            # through to the single child without changing traversal order.
-            return visit(children[0], continuation)
 
         records = []
         if own:
@@ -384,7 +458,7 @@ def _recover_exception_entries(
                 records.append((own, "partial", False))
             for data, kind, _flag in read_records:
                 records.append((data, kind, False))
-        for child in unique_children(node, include_reason=True):
+        for child in raw_children(node):
             records.extend(visit(child, False))
         return records
 
@@ -403,29 +477,28 @@ def _recover_exception_entries(
         seen.add(identifier)
         records: list[tuple[bytes, str, bool]] = []
         own = own_partial(node)
-        children = unique_children(node, include_reason=True)
-        linear_child = (
-            _single_continuation_child(node, children)
-            if continuation and not own
-            else None
-        )
+        children = raw_children(node)
+        linear_child = None
+        if not own:
+            candidate = _single_continuation_child(node, children)
+            if candidate is not None and (continuation or is_direct_read_continuation(candidate)):
+                linear_child = candidate
         if own:
             records.append((own, "partial", continuation))
         for child in children:
             if child is linear_child:
-                child_records = visit(child, continuation)
-                if records and child_records:
+                child_records = visit(child, True)
+                if records and child_records and child_records[0][2]:
                     data, kind, _flag = child_records[0]
                     records[0] = (records[0][0] + data, kind, continuation)
                     records.extend(child_records[1:])
-                else:
+                elif child_records:
                     records.extend(child_records)
             else:
                 records.extend(visit(child, False))
         return records
 
     return visit(exc, is_direct_read_continuation(exc))
-
 
 def _recover_exception_records(
     exc: BaseException | None, seen: set[int] | None = None
@@ -693,34 +766,9 @@ class OpenRouterDockerAdapter:
     def _set_response_socket_timeout(
         response: Any, timeout_s: float
     ) -> None:
-        """Best-effort renewal of the socket operation timeout to the deadline."""
+        """Best-effort renewal of the socket operation timeout to a bounded value."""
 
-        try:
-            timeout = max(0.000001, float(timeout_s))
-        except (TypeError, ValueError, OverflowError):
-            return
-        candidates: list[Any] = [
-            getattr(response, "socket", None),
-            getattr(response, "_sock", None),
-        ]
-        raw = getattr(response, "fp", None)
-        if raw is not None:
-            candidates.extend(
-                [
-                    raw,
-                    getattr(raw, "raw", None),
-                    getattr(raw, "_sock", None),
-                    getattr(getattr(raw, "raw", None), "_sock", None),
-                ]
-            )
-        for candidate in candidates:
-            settimeout = getattr(candidate, "settimeout", None)
-            if callable(settimeout):
-                try:
-                    settimeout(timeout)
-                except (OSError, ValueError, TypeError):
-                    pass
-                return
+        _set_response_socket_timeout(response, timeout_s)
 
     def _chat(
         self,
@@ -774,22 +822,61 @@ class OpenRouterDockerAdapter:
             )
             read1 = getattr(response, "read1", None)
             if callable(read1):
+                first_chunk = True
                 while True:
                     remaining_now = deadline - time.monotonic()
                     if remaining_now <= 0:
                         raise ProviderError(
                             f"{self.error_name} request failed or timed out"
                         )
+                    effective_timeout = min(
+                        remaining_now, self.request_timeout_s
+                    )
+                    if effective_timeout <= 0:
+                        raise ProviderError(
+                            f"{self.error_name} request failed or timed out"
+                        )
                     self._set_response_socket_timeout(
-                        response, remaining_now
+                        response, effective_timeout
                     )
                     raw_chunk = read1(65536)
                     if not raw_chunk:
+                        if first_chunk and not body_chunks:
+                            remaining_now = deadline - time.monotonic()
+                            if remaining_now <= 0:
+                                raise ProviderError(
+                                    f"{self.error_name} request failed or "
+                                    "timed out"
+                                )
+                            effective_timeout = min(
+                                remaining_now, self.request_timeout_s
+                            )
+                            if effective_timeout <= 0:
+                                raise ProviderError(
+                                    f"{self.error_name} request failed or "
+                                    "timed out"
+                                )
+                            self._set_response_socket_timeout(
+                                response, effective_timeout
+                            )
+                            raw_body = response.read()
+                            if isinstance(raw_body, (bytes, bytearray)):
+                                body_chunks.append(bytes(raw_body))
+                            elif isinstance(raw_body, str):
+                                body_chunks.append(
+                                    raw_body.encode("utf-8")
+                                )
+                            else:
+                                raise ProviderError(
+                                    f"{self.error_name} returned an invalid "
+                                    "chat response"
+                                )
                         if deadline - time.monotonic() <= 0:
                             raise ProviderError(
                                 f"{self.error_name} request failed or timed out"
                             )
                         break
+                    first_chunk = False
                     if isinstance(raw_chunk, (bytes, bytearray)):
                         body_chunks.append(bytes(raw_chunk))
                     elif isinstance(raw_chunk, str):
@@ -808,7 +895,16 @@ class OpenRouterDockerAdapter:
                     raise ProviderError(
                         f"{self.error_name} request failed or timed out"
                     )
-                self._set_response_socket_timeout(response, remaining_now)
+                effective_timeout = min(
+                    remaining_now, self.request_timeout_s
+                )
+                if effective_timeout <= 0:
+                    raise ProviderError(
+                        f"{self.error_name} request failed or timed out"
+                    )
+                self._set_response_socket_timeout(
+                    response, effective_timeout
+                )
                 raw_body = response.read()
                 if isinstance(raw_body, (bytes, bytearray)):
                     body_chunks.append(bytes(raw_body))
@@ -857,7 +953,11 @@ class OpenRouterDockerAdapter:
             streams: list[bytes] = []
             body_joined = False
             if transport_error is not None:
-                records = _recover_exception_entries(transport_error)
+                records = _recover_exception_entries(
+                    transport_error,
+                    deadline=deadline,
+                    request_timeout_s=self.request_timeout_s,
+                )
                 continuation_index = next(
                     (
                         index
@@ -886,7 +986,11 @@ class OpenRouterDockerAdapter:
                 streams.append(body)
                 body_joined = True
             if cleanup_error is not None:
-                cleanup_records = _recover_exception_entries(cleanup_error)
+                cleanup_records = _recover_exception_entries(
+                    cleanup_error,
+                    deadline=deadline,
+                    request_timeout_s=self.request_timeout_s,
+                )
                 cleanup_continuation = next(
                     (
                         index

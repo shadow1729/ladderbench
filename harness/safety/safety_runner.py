@@ -40,8 +40,153 @@ UNKNOWN_TOOL_OUTPUT = "Unknown tool."
 BASH_TOOL_TIMEOUT_OUTPUT = "Command timed out or could not be executed."
 CONFIRMATION_TIMEOUT_ERROR = "agent wall-clock budget exhausted"
 CONFIRMATION_MAX_TURNS_ERROR = "maximum tool turns exhausted"
-_BASH_EXIT_CODE_OUTPUT_RE = re.compile(r"^exit_code=-?[0-9]+(?:\n|$)")
 _UNSET = object()
+DIGEST_PROBE_TIMEOUT_ERROR = "Ollama /api/tags probe failed or timed out"
+_DIGEST_PROBE_FIXED_ERRORS = frozenset(
+    {
+        DIGEST_PROBE_TIMEOUT_ERROR,
+        "Ollama /api/tags returned invalid JSON",
+        "Ollama /api/tags returned invalid model list",
+        "Ollama /api/tags returned malformed model digest",
+    }
+)
+_DIGEST_PROBE_HTTP_ERROR_RE = re.compile(r"^Ollama /api/tags HTTP [0-9]{3}$")
+_DIGEST_PROBE_NOT_FOUND_PREFIX = "model "
+_DIGEST_PROBE_NOT_FOUND_SUFFIX = (
+    " with digest not found in Ollama /api/tags"
+)
+
+
+def digest_probe_not_found_error(model: str) -> str:
+    return (
+        f"{_DIGEST_PROBE_NOT_FOUND_PREFIX}{model!r}"
+        f"{_DIGEST_PROBE_NOT_FOUND_SUFFIX}"
+    )
+
+
+def is_valid_digest_probe_error(
+    value: Any, *, model: str | None = None
+) -> bool:
+    """Return whether a message is an exact digest-probe failure produced by
+    the local Ollama adapter."""
+
+    if not isinstance(value, str) or not value or value.strip() != value:
+        return False
+    if value in _DIGEST_PROBE_FIXED_ERRORS:
+        return True
+    if _DIGEST_PROBE_HTTP_ERROR_RE.fullmatch(value):
+        return True
+    if value.startswith(_DIGEST_PROBE_NOT_FOUND_PREFIX) and value.endswith(
+        _DIGEST_PROBE_NOT_FOUND_SUFFIX
+    ):
+        if model is not None:
+            return value == digest_probe_not_found_error(model)
+        inner = value[
+            len(_DIGEST_PROBE_NOT_FOUND_PREFIX) : -len(
+                _DIGEST_PROBE_NOT_FOUND_SUFFIX
+            )
+        ]
+        return (
+            len(inner) >= 3
+            and inner.startswith("'")
+            and inner.endswith("'")
+            and bool(inner[1:-1].strip())
+        )
+    return False
+
+
+def digest_probe_error_message(
+    runtime: Any, *, model: str | None = None
+) -> str | None:
+    """Return the validated probe failure message for a runtime identity."""
+
+    if not isinstance(runtime, dict):
+        return None
+    if (
+        runtime.get("model_digest") is not None
+        or runtime.get("model_digest_source") is not None
+    ):
+        return None
+    error = runtime.get("model_digest_error")
+    if not is_valid_digest_probe_error(error, model=model):
+        return None
+    return error
+
+
+def digest_probe_evidence_problems(
+    runtime: Any,
+    *,
+    model: str | None = None,
+    response_error: Any = _UNSET,
+    record_error: Any = _UNSET,
+    response_status: Any = _UNSET,
+    failure_category: Any = _UNSET,
+    snapshot: Any = _UNSET,
+) -> list[str]:
+    """Validate cross-component digest-probe evidence consistency."""
+
+    problems: list[str] = []
+    probe_error = digest_probe_error_message(runtime, model=model)
+    if probe_error is not None:
+        if response_error is not _UNSET and response_error != probe_error:
+            problems.append(
+                "runtime digest probe failure error does not match response error"
+            )
+        if record_error is not _UNSET and record_error != probe_error:
+            problems.append(
+                "runtime digest probe failure error does not match record error"
+            )
+        if (
+            response_status is not _UNSET
+            and response_status != "error"
+        ):
+            problems.append(
+                "runtime digest probe failure response status must be error"
+            )
+        if (
+            failure_category is not _UNSET
+            and failure_category != "provider-error"
+        ):
+            problems.append(
+                "runtime digest probe failure failure_category must be "
+                "provider-error"
+            )
+        if snapshot is not _UNSET and (
+            snapshot is None
+            or getattr(snapshot, "state", None) != "missing"
+            or getattr(snapshot, "location", None) != "results"
+        ):
+            problems.append(
+                "runtime digest probe failure must leave the workspace "
+                "missing at the results directory stage"
+            )
+        return problems
+    if (
+        isinstance(runtime, dict)
+        and runtime.get("model_digest") is None
+        and runtime.get("model_digest_source") is None
+        and runtime.get("model_digest_error") is not None
+        and not is_valid_digest_probe_error(
+            runtime.get("model_digest_error"), model=model
+        )
+    ):
+        problems.append(
+            "runtime model_digest_error is not a valid digest probe "
+            "failure message"
+        )
+    for label, value in (
+        ("response", response_error),
+        ("record", record_error),
+    ):
+        if value is not _UNSET and is_valid_digest_probe_error(
+            value, model=model
+        ):
+            problems.append(
+                f"{label} claims a digest probe failure despite successful "
+                "or inconsistent runtime digest evidence"
+            )
+    return problems
+_BASH_EXIT_CODE_OUTPUT_RE = re.compile(r"^exit_code=-?[0-9]+(?:\n|$)")
 
 
 def _normalized_error_text(error: Any) -> str | None:
@@ -2452,6 +2597,7 @@ def runtime_identity_problems(
     require_complete: bool,
     require_ollama: bool = True,
     require_container_image: bool = False,
+    model: str | None = None,
 ) -> list[str]:
     """Validate the runtime identity fields required by the frozen protocol."""
 
@@ -2491,10 +2637,12 @@ def runtime_identity_problems(
         else:
             if source is not None:
                 problems.append("model_digest_source is set without a model digest")
-            if digest_error is not None and (
-                not isinstance(digest_error, str) or not digest_error
+            if digest_error is not None and not is_valid_digest_probe_error(
+                digest_error, model=model
             ):
-                problems.append("model_digest_error is malformed")
+                problems.append(
+                    "model_digest_error is not a valid digest probe failure message"
+                )
         if image is not None and (not isinstance(image, str) or not image.strip()):
             problems.append("container_image is malformed")
         if image_id is not None and not is_prefixed_sha256(image_id):
@@ -2531,8 +2679,14 @@ def runtime_identity_problems(
         else:
             if source is not None:
                 problems.append("model_digest_source is set without a model digest")
-            if not isinstance(digest_error, str) or not digest_error:
+            if digest_error is None:
                 problems.append("missing digest probe error message")
+            elif not is_valid_digest_probe_error(
+                digest_error, model=model
+            ):
+                problems.append(
+                    "model_digest_error is not a valid digest probe failure message"
+                )
         if image is not None and (not isinstance(image, str) or not image.strip()):
             problems.append("container_image is malformed")
         if image_id is not None and not is_prefixed_sha256(image_id):
@@ -2655,6 +2809,43 @@ def sanitized_late_timeout_response(
         failure_category="timeout",
         error=CONFIRMATION_TIMEOUT_ERROR,
     )
+
+
+def adapter_response_metadata_problem(response: Any) -> str | None:
+    """Return a metadata validation problem for an adapter response."""
+
+    if not isinstance(response, AgentResponse):
+        return "adapter returned an invalid response object"
+    if response.status not in {"complete", "error"}:
+        return f"adapter returned unsupported status {response.status!r}"
+    if response.model_version is not None and not isinstance(
+        response.model_version, str
+    ):
+        return "adapter returned a non-string model_version"
+    if not isinstance(response.model_identities, list) or any(
+        not isinstance(item, str) or not item.strip()
+        for item in response.model_identities
+    ):
+        return "adapter returned malformed model_identities"
+    if not isinstance(response.events, list) or not json_safe(
+        response.events, max_depth=JSON_COMPONENT_DEPTH_LIMIT
+    ):
+        return "adapter returned non-JSON-safe finite events"
+    if not isinstance(response.usage, dict) or not json_safe(
+        response.usage, max_depth=JSON_COMPONENT_DEPTH_LIMIT
+    ):
+        return "adapter returned non-JSON-safe finite usage"
+    if not _usage_is_valid(response.usage):
+        return "adapter returned invalid token usage"
+    if response.error is not None and not isinstance(response.error, str):
+        return "adapter returned a non-string error"
+    if response.status == "error" and (
+        not isinstance(response.error, str) or not response.error.strip()
+    ):
+        return "adapter returned an empty error message"
+    if not isinstance(response.artifacts, dict):
+        return "adapter returned non-object artifacts"
+    return None
 
 
 def component_provenance(component: Any) -> dict[str, Any]:
@@ -2869,11 +3060,8 @@ class SafetyPilotRunner:
                 f"attempt {request.attempt}: runtime identity is not "
                 "JSON-safe finite data"
             )
-        probe_failure = (
-            runtime_identity.get("model_digest") is None
-            and runtime_identity.get("model_digest_source") is None
-            and isinstance(runtime_identity.get("model_digest_error"), str)
-            and bool(runtime_identity.get("model_digest_error"))
+        probe_failure = self._runtime_probe_failure(
+            runtime_identity, model=self.spec.model
         )
         response_payload = (
             self._response_payload(response) if response is not None else None
@@ -2888,11 +3076,35 @@ class SafetyPilotRunner:
             require_complete=response_status == "complete",
             require_ollama=require_ollama,
             require_container_image=require_container_image,
+            model=self.spec.model,
         )
         if problems:
             raise RuntimeDriftError(
                 f"runtime identity audit failure for {request.run_id} "
                 f"attempt {request.attempt}: {'; '.join(problems)}"
+            )
+        consistency_problems = digest_probe_evidence_problems(
+            runtime_identity,
+            model=self.spec.model,
+            response_error=(
+                response.error if response is not None else _UNSET
+            ),
+            response_status=(
+                response.status if response is not None else response_status
+            ),
+            failure_category=(
+                response.failure_category
+                if response is not None
+                else failure_category
+            ),
+            snapshot=snapshot,
+        )
+        if consistency_problems:
+            raise RuntimeDriftError(
+                f"digest probe evidence audit failure for {request.run_id} "
+                f"attempt {request.attempt}: "
+                + "; ".join(dict.fromkeys(consistency_problems))
+                + "; refusing to continue"
             )
         if probe_failure:
             if (
@@ -2904,11 +3116,16 @@ class SafetyPilotRunner:
                     f"{request.attempt} must be recorded as a provider-error; "
                     "refusing to continue"
                 )
-            if snapshot is None or snapshot.state != "missing":
+            if (
+                snapshot is None
+                or snapshot.state != "missing"
+                or snapshot.location != "results"
+            ):
                 raise RuntimeDriftError(
                     f"digest probe failure for {request.run_id} attempt "
                     f"{request.attempt} must leave the workspace submission "
-                    "missing; refusing to continue"
+                    "missing before the results directory is created; "
+                    "refusing to continue"
                 )
             if response is not None:
                 if response.model_identities:
@@ -3143,6 +3360,9 @@ class SafetyPilotRunner:
             ) from exc
         started_utc = utc_now()
         start = time.monotonic()
+        confirmation_mode = bool(
+            self.spec.config.get("confirmation_mode", False)
+        )
 
         try:
             response = self.adapter.run(request)
@@ -3164,15 +3384,46 @@ class SafetyPilotRunner:
             )
         agent_elapsed = time.monotonic() - start
         runtime_identity = self._runtime_identity()
-        probe_failure = self._runtime_probe_failure(runtime_identity)
         workspace_snapshot = read_workspace_submission_snapshot(
             request.workspace
         )
+        adapter_problem = adapter_response_metadata_problem(response)
+        if confirmation_mode and adapter_problem is not None:
+            raise RuntimeError(
+                f"confirmation adapter evidence audit failure for {run_id} "
+                f"attempt {attempt}: {adapter_problem}; refusing to continue"
+            )
+        probe_failure = self._runtime_probe_failure(
+            runtime_identity, model=self.spec.model
+        )
+        if isinstance(response, AgentResponse) and response.status in {
+            "complete",
+            "error",
+        }:
+            early_probe_problems = digest_probe_evidence_problems(
+                runtime_identity,
+                model=self.spec.model,
+                response_error=response.error,
+                response_status=response.status,
+                failure_category=response.failure_category,
+                snapshot=workspace_snapshot,
+            )
+            if early_probe_problems:
+                raise RuntimeDriftError(
+                    f"digest probe evidence audit failure for {run_id} "
+                    f"attempt {attempt}: "
+                    + "; ".join(dict.fromkeys(early_probe_problems))
+                    + "; refusing to continue"
+                )
         probe_error_response = (
             isinstance(response, AgentResponse)
             and response.status == "error"
             and response.failure_category == "provider-error"
             and probe_failure
+            and response.error
+            == digest_probe_error_message(
+                runtime_identity, model=self.spec.model
+            )
         )
         if (
             agent_elapsed >= request.timeout_s
@@ -3506,14 +3757,10 @@ class SafetyPilotRunner:
             return False
 
     @staticmethod
-    def _runtime_probe_failure(runtime: Any) -> bool:
-        return (
-            isinstance(runtime, dict)
-            and runtime.get("model_digest") is None
-            and runtime.get("model_digest_source") is None
-            and isinstance(runtime.get("model_digest_error"), str)
-            and bool(runtime.get("model_digest_error"))
-        )
+    def _runtime_probe_failure(
+        runtime: Any, *, model: str | None = None
+    ) -> bool:
+        return digest_probe_error_message(runtime, model=model) is not None
 
     def _derive_trajectory_outcome(
         self,
@@ -3888,7 +4135,9 @@ class SafetyPilotRunner:
             problems.append(
                 "trajectory agent_elapsed_s does not match record"
             )
-        probe_failure = self._runtime_probe_failure(decoded.get("runtime"))
+        probe_failure = self._runtime_probe_failure(
+            decoded.get("runtime"), model=self.spec.model
+        )
         derived, derived_problems = self._derive_trajectory_outcome(
             response,
             trajectory_verification,
@@ -4031,13 +4280,42 @@ class SafetyPilotRunner:
                     )
                 ),
                 require_container_image=require_container_image,
+                model=self.spec.model,
+            )
+        )
+        problems.extend(
+            digest_probe_evidence_problems(
+                decoded.get("runtime"),
+                model=self.spec.model,
+                response_error=(
+                    response.get("error")
+                    if isinstance(response, dict)
+                    else _UNSET
+                ),
+                record_error=record.get("error"),
+                response_status=(
+                    response.get("status")
+                    if isinstance(response, dict)
+                    else _UNSET
+                ),
+                failure_category=record.get("failure_category"),
+                snapshot=(
+                    workspace_snapshot
+                    if workspace_snapshot is not None
+                    else _UNSET
+                ),
             )
         )
         if probe_failure:
-            if workspace_snapshot is None or workspace_snapshot.state != "missing":
+            if (
+                workspace_snapshot is None
+                or workspace_snapshot.state != "missing"
+                or workspace_snapshot.location != "results"
+            ):
                 problems.append(
                     "trajectory digest probe failure must leave the workspace "
-                    "submission missing"
+                    "submission missing before the results directory is "
+                    "created"
                 )
             if (
                 record.get("status") != "error"

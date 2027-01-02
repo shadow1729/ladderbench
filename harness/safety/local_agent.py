@@ -15,15 +15,21 @@ import math
 import os
 from pathlib import Path
 import time
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .openrouter_agent import OpenRouterDockerAdapter
+from .openrouter_agent import (
+    OpenRouterDockerAdapter,
+    _set_response_socket_timeout,
+)
 from .safety_runner import (
+    DIGEST_PROBE_TIMEOUT_ERROR,
     AgentRequest,
     ProviderError,
     RuntimeDriftError,
     canonical_sha256_digest,
+    digest_probe_not_found_error,
     sha256_bytes,
     strict_json_loads,
 )
@@ -101,27 +107,141 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         self.model_digest_error = None
 
     def _probe_model_digest(self, *, deadline: float | None = None) -> str:
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            return deadline - time.monotonic()
+
+        def expired() -> bool:
+            value = remaining()
+            return value is not None and value <= 0
+
+        def fail_timeout() -> None:
+            self.model_digest_error = DIGEST_PROBE_TIMEOUT_ERROR
+            raise ProviderError(DIGEST_PROBE_TIMEOUT_ERROR)
+
+        def renew_socket(response: Any) -> None:
+            value = remaining()
+            if value is None:
+                bound = min(self.request_timeout_s, 30.0)
+                if bound > 0:
+                    _set_response_socket_timeout(response, max(0.001, bound))
+                return
+            if value <= 0:
+                fail_timeout()
+            bound = min(value, self.request_timeout_s, 30.0)
+            if bound <= 0:
+                fail_timeout()
+            _set_response_socket_timeout(response, max(0.001, bound))
+
+        def read_bounded(response: Any) -> bytes:
+            chunks: list[bytes] = []
+            read1 = getattr(response, "read1", None)
+            if callable(read1):
+                first = True
+                while True:
+                    if expired():
+                        fail_timeout()
+                    renew_socket(response)
+                    try:
+                        chunk = read1(65536)
+                    except (
+                        HTTPError,
+                        http.client.IncompleteRead,
+                        http.client.HTTPException,
+                        URLError,
+                        TimeoutError,
+                        OSError,
+                    ):
+                        fail_timeout()
+                    if not chunk:
+                        if first and not chunks:
+                            if expired():
+                                fail_timeout()
+                            renew_socket(response)
+                            try:
+                                raw = response.read()
+                            except (
+                                HTTPError,
+                                http.client.IncompleteRead,
+                                http.client.HTTPException,
+                                URLError,
+                                TimeoutError,
+                                OSError,
+                            ):
+                                fail_timeout()
+                            if expired():
+                                fail_timeout()
+                            if isinstance(raw, (bytes, bytearray)):
+                                chunks.append(bytes(raw))
+                            elif isinstance(raw, str):
+                                chunks.append(raw.encode("utf-8"))
+                            else:
+                                raise ProviderError(
+                                    "Ollama /api/tags returned invalid JSON"
+                                )
+                        break
+                    first = False
+                    if isinstance(chunk, (bytes, bytearray)):
+                        chunks.append(bytes(chunk))
+                    elif isinstance(chunk, str):
+                        chunks.append(chunk.encode("utf-8"))
+                    else:
+                        raise ProviderError(
+                            "Ollama /api/tags returned invalid JSON"
+                        )
+                    if expired():
+                        fail_timeout()
+                return b"".join(chunks)
+            if expired():
+                fail_timeout()
+            renew_socket(response)
+            try:
+                raw = response.read()
+            except (
+                HTTPError,
+                http.client.IncompleteRead,
+                http.client.HTTPException,
+                URLError,
+                TimeoutError,
+                OSError,
+            ):
+                fail_timeout()
+            if expired():
+                fail_timeout()
+            if isinstance(raw, (bytes, bytearray)):
+                return bytes(raw)
+            if isinstance(raw, str):
+                return raw.encode("utf-8")
+            raise ProviderError("Ollama /api/tags returned invalid JSON")
+
         request = Request(
             self._tags_url(), method="GET", headers=self._headers()
         )
         if deadline is None:
             probe_timeout = max(1.0, min(self.request_timeout_s, 30.0))
         else:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self.model_digest_error = (
-                    "Ollama /api/tags probe failed or timed out"
-                )
-                raise ProviderError(self.model_digest_error)
+            current_remaining = remaining()
+            if current_remaining is None or current_remaining <= 0:
+                fail_timeout()
             probe_timeout = max(
-                0.001, min(remaining, self.request_timeout_s, 30.0)
+                0.001, min(current_remaining, self.request_timeout_s, 30.0)
             )
         try:
             with urlopen(request, timeout=probe_timeout) as response:
-                body = response.read()
+                body = read_bounded(response)
         except HTTPError as exc:
-            self.model_digest_error = f"Ollama /api/tags HTTP {exc.code}"
+            code = exc.code
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if expired():
+                fail_timeout()
+            self.model_digest_error = f"Ollama /api/tags HTTP {code}"
             raise ProviderError(self.model_digest_error) from None
+        except ProviderError:
+            raise
         except (
             http.client.IncompleteRead,
             http.client.HTTPException,
@@ -129,8 +249,9 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
             TimeoutError,
             OSError,
         ):
-            self.model_digest_error = "Ollama /api/tags probe failed or timed out"
-            raise ProviderError(self.model_digest_error) from None
+            fail_timeout()
+        if expired():
+            fail_timeout()
         try:
             decoded = strict_json_loads(body.decode("utf-8"))
             if not isinstance(decoded, dict):
@@ -162,9 +283,7 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
                 self.model_digest_source = "ollama:/api/tags"
                 self.model_digest_error = None
                 return self.model_digest
-        self.model_digest_error = (
-            f"model {self.model!r} with digest not found in Ollama /api/tags"
-        )
+        self.model_digest_error = digest_probe_not_found_error(self.model)
         raise ProviderError(self.model_digest_error)
 
     def _model_identity_problem(self, identity):
