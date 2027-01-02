@@ -331,7 +331,7 @@ class LocalDockerAdapterTests(unittest.TestCase):
             return_value=_FakeHTTPResponse(b"{}"),
         ):
             with patch(
-                "harness.safety.local_agent.json.loads",
+                "harness.safety.safety_runner.json.loads",
                 side_effect=RecursionError("deep"),
             ):
                 with self.assertRaisesRegex(ProviderError, "invalid JSON"):

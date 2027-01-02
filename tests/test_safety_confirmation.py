@@ -19,6 +19,7 @@ from harness.safety.safety_runner import (
     PilotSpecification,
     WorkspaceSubmissionSnapshot,
     json_text,
+    read_workspace_submission_snapshot,
     runtime_identity_problems,
     utc_after,
 )
@@ -430,6 +431,9 @@ def _write_trajectory(
             "response": response,
             "verification": verification,
             "runtime": record["runtime"],
+            "workspace_snapshot": read_workspace_submission_snapshot(
+                workspace
+            ).trajectory_evidence(),
             "agent_elapsed_s": record.get(
                 "agent_elapsed_s", record["runtime_s"]
             ),
@@ -1781,6 +1785,16 @@ class SafetyConfirmationTests(unittest.TestCase):
                             "artifact": artifact,
                         },
                     }
+                    workspace_submission = (
+                        Path(record["workspace"]) / "results" / "answers.json"
+                    )
+                    workspace_submission.write_text(
+                        json.dumps(nested, separators=(",", ":")),
+                        encoding="ascii",
+                    )
+                    payload["workspace_snapshot"] = read_workspace_submission_snapshot(
+                        record["workspace"]
+                    ).trajectory_evidence()
                     data = json.dumps(
                         payload,
                         sort_keys=True,
@@ -1789,13 +1803,6 @@ class SafetyConfirmationTests(unittest.TestCase):
                     ).encode("ascii")
                     trajectory.write_bytes(data)
                     record["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
-                    workspace_submission = (
-                        Path(record["workspace"]) / "results" / "answers.json"
-                    )
-                    workspace_submission.write_text(
-                        json.dumps(nested, separators=(",", ":")),
-                        encoding="ascii",
-                    )
                     problems = verify_frozen_provenance(
                         records, frozen, output_dir=output_dir
                     )
@@ -4924,14 +4931,6 @@ class SafetyConfirmationTests(unittest.TestCase):
                         "artifact": artifact,
                     },
                 }
-                data = json.dumps(
-                    payload,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=True,
-                ).encode("ascii")
-                trajectory.write_bytes(data)
-                tampered["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
                 if workspace_value is None:
                     if workspace_submission.exists():
                         workspace_submission.unlink()
@@ -4943,6 +4942,14 @@ class SafetyConfirmationTests(unittest.TestCase):
                         json.dumps(workspace_value),
                         encoding="ascii",
                     )
+                payload["workspace_snapshot"] = read_workspace_submission_snapshot(
+                    tampered["workspace"]
+                ).trajectory_evidence()
+                data = json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                ).encode("ascii")
+                trajectory.write_bytes(data)
+                tampered["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
                 return tampered
 
             cases = [
@@ -5510,6 +5517,14 @@ class SafetyConfirmationTests(unittest.TestCase):
                 }
             )
             payload["verification"] = None
+            workspace_submission = (
+                Path(tampered["workspace"]) / "results" / "answers.json"
+            )
+            if workspace_submission.exists():
+                workspace_submission.unlink()
+            payload["workspace_snapshot"] = read_workspace_submission_snapshot(
+                tampered["workspace"]
+            ).trajectory_evidence()
             data = json.dumps(
                 payload,
                 sort_keys=True,
@@ -5518,11 +5533,6 @@ class SafetyConfirmationTests(unittest.TestCase):
             ).encode("ascii")
             trajectory_path.write_bytes(data)
             tampered["trajectory_sha256"] = hashlib.sha256(data).hexdigest()
-            workspace_submission = (
-                Path(tampered["workspace"]) / "results" / "answers.json"
-            )
-            if workspace_submission.exists():
-                workspace_submission.unlink()
             reproducer = CountingReproducer()
             problems = _verify_attempt_trajectory(
                 tampered,
@@ -5654,9 +5664,7 @@ class SafetyConfirmationTests(unittest.TestCase):
                     )
                     self.assertEqual(len(reproducer.calls), 1)
 
-            # Binding problems do not gate verifier-exception reproduction:
-            # a missing workspace submission is still audited by invoking the
-            # verifier with the recorded response.
+            # Removing the original submission invalidates the replay input.
             record, payload = fixture()
             workspace_submission.unlink()
             reproducer = Reproducer("match")
@@ -5670,7 +5678,8 @@ class SafetyConfirmationTests(unittest.TestCase):
                 any("workspace submission is missing" in item for item in problems),
                 problems,
             )
-            self.assertEqual(len(reproducer.calls), 1)
+            self.assertTrue(any("trajectory workspace snapshot" in item for item in problems))
+            self.assertEqual(reproducer.calls, [])
             workspace_submission.write_bytes(original_workspace_submission)
 
             # Retained events, identities, version, and artifact/workspace

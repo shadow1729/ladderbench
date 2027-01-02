@@ -165,31 +165,30 @@ def _set_response_socket_timeout(response: Any, timeout_s: float) -> None:
     """Best-effort renewal of the socket operation timeout to a bounded value."""
 
     try:
-        timeout = max(0.000001, float(timeout_s))
+        timeout = float(timeout_s)
     except (TypeError, ValueError, OverflowError):
         return
-    candidates: list[Any] = [
-        getattr(response, "socket", None),
-        getattr(response, "_sock", None),
-    ]
-    raw = getattr(response, "fp", None)
-    if raw is not None:
-        candidates.extend(
-            [
-                raw,
-                getattr(raw, "raw", None),
-                getattr(raw, "_sock", None),
-                getattr(getattr(raw, "raw", None), "_sock", None),
-            ]
-        )
-    for candidate in candidates:
+    if not math.isfinite(timeout) or timeout <= 0:
+        return
+    pending = [response]
+    seen = set()
+    while pending:
+        candidate = pending.pop()
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
         settimeout = getattr(candidate, "settimeout", None)
         if callable(settimeout):
             try:
                 settimeout(timeout)
             except (OSError, ValueError, TypeError):
                 pass
-            return
+            else:
+                return
+        pending.extend(
+            getattr(candidate, name, None)
+            for name in ("fp", "raw", "_sock", "socket")
+        )
 
 def _recover_exception_entries(
     exc: BaseException | None,
@@ -233,18 +232,10 @@ def _recover_exception_entries(
 
     def renew_timeout(response: Any) -> bool:
         remaining = deadline_remaining()
-        if remaining is None:
+        bounds = [value for value in (remaining, request_timeout_s) if value is not None]
+        if not bounds:
             return True
-        if remaining <= 0:
-            return False
-        bound = remaining
-        if request_timeout_s is not None:
-            try:
-                cap = float(request_timeout_s)
-            except (TypeError, ValueError, OverflowError):
-                cap = remaining
-            if cap > 0:
-                bound = min(bound, cap)
+        bound = min(bounds)
         if bound <= 0:
             return False
         _set_response_socket_timeout(response, bound)
@@ -263,40 +254,6 @@ def _recover_exception_entries(
                 continue
             children.append(child)
         return children
-
-    def is_direct_read_continuation(node: BaseException | None) -> bool:
-        if not isinstance(node, BaseException):
-            return False
-        if isinstance(node, HTTPError):
-            return False
-        if isinstance(node, http.client.IncompleteRead):
-            return True
-        if own_partial(node):
-            return True
-        children = raw_children(node)
-        if isinstance(node, URLError):
-            reason = getattr(node, "reason", None)
-            if isinstance(reason, BaseException):
-                if isinstance(reason, (HTTPError, URLError)):
-                    return is_direct_read_continuation(reason)
-                if isinstance(
-                    reason,
-                    (TimeoutError, OSError, http.client.HTTPException),
-                ):
-                    return True
-                return False
-            if len(children) == 1 and is_direct_read_continuation(children[0]):
-                return True
-            return False
-        if isinstance(
-            node, (TimeoutError, OSError, http.client.HTTPException)
-        ):
-            if len(children) == 1 and is_direct_read_continuation(children[0]):
-                return True
-            return True
-        if len(children) == 1 and is_direct_read_continuation(children[0]):
-            return True
-        return False
 
     def read_incrementally(
         response: Any,
@@ -353,72 +310,6 @@ def _recover_exception_entries(
                 return b"", ProviderError("invalid chat response body type")
         return b"".join(chunks), None
 
-    def _single_continuation_child(
-        node: BaseException, children: list[BaseException]
-    ) -> BaseException | None:
-        if not children:
-            return None
-        if isinstance(node, URLError):
-            reason = getattr(node, "reason", None)
-            if (
-                isinstance(reason, BaseException)
-                and reason is children[0]
-                and is_direct_read_continuation(reason)
-            ):
-                return reason
-            if len(children) == 1 and is_direct_read_continuation(children[0]):
-                return children[0]
-            return None
-        if len(children) == 1 and is_direct_read_continuation(children[0]):
-            return children[0]
-        return None
-
-    def visit_incomplete_read(
-        node: http.client.IncompleteRead, continuation: bool
-    ) -> list[tuple[bytes, str, bool]]:
-        identifier = id(node)
-        if identifier in seen:
-            return []
-        seen.add(identifier)
-        own = own_partial(node)
-        children = raw_children(node)
-        if not children:
-            return [(own, "incomplete-read", continuation)] if own else []
-
-        if len(children) == 1 and is_direct_read_continuation(children[0]):
-            child = children[0]
-            if isinstance(child, http.client.IncompleteRead):
-                child_records = visit_incomplete_read(
-                    child, continuation
-                )
-            else:
-                child_records = visit(child, continuation)
-            records: list[tuple[bytes, str, bool]] = []
-            if (
-                own
-                and child_records
-                and child_records[0][2]
-            ):
-                data, kind, _flag = child_records[0]
-                combined = own + data
-                if combined:
-                    records.append((combined, kind, continuation))
-                records.extend(child_records[1:])
-                return records
-            if own:
-                records.append((own, "incomplete-read", continuation))
-            records.extend(child_records)
-            return records
-
-        records = []
-        if own:
-            records.append((own, "incomplete-read", continuation))
-        # Branching cause/context graphs are independent response streams.
-        # Only the node's own partial (if any) continues the active stream.
-        for child in children:
-            records.extend(visit(child, False))
-        return records
-
     def visit_http_error(
         node: HTTPError,
     ) -> list[tuple[bytes, str, bool]]:
@@ -430,9 +321,7 @@ def _recover_exception_entries(
         body, read_error = read_incrementally(node)
         read_records: list[tuple[bytes, str, bool]] = []
         if read_error is not None:
-            read_records = visit(
-                read_error, is_direct_read_continuation(read_error)
-            )
+            read_records = visit(read_error, True)
         records: list[tuple[bytes, str, bool]] = []
         continuation_index = next(
             (
@@ -463,42 +352,33 @@ def _recover_exception_entries(
         return records
 
     def visit(
-        node: BaseException | None, continuation: bool = False
+        node: BaseException, outer: bool,
+        prefix: bytes = b"", prefix_kind: str = "partial",
     ) -> list[tuple[bytes, str, bool]]:
-        if not isinstance(node, BaseException):
-            return []
-        if isinstance(node, http.client.IncompleteRead):
-            return visit_incomplete_read(node, continuation)
+        if id(node) in seen:
+            return [(prefix, prefix_kind, outer)] if prefix else []
         if isinstance(node, HTTPError):
             return visit_http_error(node)
-        identifier = id(node)
-        if identifier in seen:
-            return []
-        seen.add(identifier)
-        records: list[tuple[bytes, str, bool]] = []
+        seen.add(id(node))
         own = own_partial(node)
-        children = raw_children(node)
-        linear_child = None
-        if not own:
-            candidate = _single_continuation_child(node, children)
-            if candidate is not None and (continuation or is_direct_read_continuation(candidate)):
-                linear_child = candidate
+        kind = prefix_kind
         if own:
-            records.append((own, "partial", continuation))
+            kind = (
+                "incomplete-read" if isinstance(node, http.client.IncompleteRead)
+                else "partial"
+            )
+        data = prefix + own
+        children = raw_children(node)
+        if len(children) == 1:
+            child = children[0]
+            if not isinstance(child, HTTPError) and len(raw_children(child)) <= 1:
+                return visit(child, outer, data, kind)
+        records = [(data, kind, outer)] if data else []
         for child in children:
-            if child is linear_child:
-                child_records = visit(child, True)
-                if records and child_records and child_records[0][2]:
-                    data, kind, _flag = child_records[0]
-                    records[0] = (records[0][0] + data, kind, continuation)
-                    records.extend(child_records[1:])
-                elif child_records:
-                    records.extend(child_records)
-            else:
-                records.extend(visit(child, False))
+            records.extend(visit(child, False))
         return records
 
-    return visit(exc, is_direct_read_continuation(exc))
+    return visit(exc, True)
 
 def _recover_exception_records(
     exc: BaseException | None, seen: set[int] | None = None

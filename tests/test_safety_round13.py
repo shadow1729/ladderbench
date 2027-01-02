@@ -910,7 +910,7 @@ class Round13DigestProbeEvidenceTests(unittest.TestCase):
                 (results_dir / "answers.json").unlink()
             if results_dir.is_dir():
                 results_dir.rmdir()
-            _rewrite(record, output_dir, payload)
+            _rewrite(record, output_dir, payload, capture_snapshot=True)
             return _verify_attempt_trajectory(
                 record,
                 output_dir,

@@ -479,6 +479,14 @@ class DeadlineAndToolEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
             adapter = ProbeAdapter()
+            clock = [0.0]
+            start_container = adapter._start_container
+
+            def slow_start(request):
+                container = start_container(request)
+                clock[0] = 11.0
+                return container
+
             with (
                 patch(
                     "harness.safety.local_agent.urlopen",
@@ -486,8 +494,9 @@ class DeadlineAndToolEvidenceTests(unittest.TestCase):
                 ) as urlopen_mock,
                 patch(
                     "harness.safety.local_agent.time.monotonic",
-                    side_effect=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11.0],
+                    side_effect=lambda: clock[0],
                 ),
+                patch.object(adapter, "_start_container", side_effect=slow_start),
             ):
                 response = adapter.run(
                     _request(workspace, timeout_s=10.0, max_turns=1)
@@ -1204,6 +1213,9 @@ class SchemaBWorkspaceStateTests(unittest.TestCase):
                     }
                 )
                 payload["verification"] = verification
+                payload["workspace_snapshot"] = read_workspace_submission_snapshot(
+                    record["workspace"]
+                ).trajectory_evidence()
                 rewrite(record, payload)
                 return record
 

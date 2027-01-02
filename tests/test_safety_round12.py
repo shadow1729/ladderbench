@@ -1166,6 +1166,9 @@ class VerifierReplayRegressionTests(unittest.TestCase):
                 }
             )
             payload["verification"] = None
+            payload["workspace_snapshot"] = read_workspace_submission_snapshot(
+                workspace
+            ).trajectory_evidence()
             data = json.dumps(
                 payload,
                 sort_keys=True,

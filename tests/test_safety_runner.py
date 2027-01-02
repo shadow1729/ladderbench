@@ -49,7 +49,7 @@ def make_specification(root: Path) -> PilotSpecification:
     config = repo / "config/safety_pilot.toml"
     config.parent.mkdir(parents=True)
     shutil.copy(ROOT / "config/safety_pilot.toml", config)
-    return PilotSpecification.load(config, repo)
+    return replace(PilotSpecification.load(config, repo), model="fake-v1")
 
 
 class FakeAdapter:

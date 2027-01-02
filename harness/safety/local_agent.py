@@ -10,12 +10,12 @@ on the host talks to the model endpoint.
 from __future__ import annotations
 
 import http.client
-import json
 import math
 import os
 from pathlib import Path
+import re
 import time
-from typing import Any
+from typing import Any, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -107,128 +107,63 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         self.model_digest_error = None
 
     def _probe_model_digest(self, *, deadline: float | None = None) -> str:
-        def remaining() -> float | None:
-            if deadline is None:
-                return None
-            return deadline - time.monotonic()
+        self._reset_probe()
+        cap = min(self.request_timeout_s, 30.0)
+        if deadline is None:
+            deadline = time.monotonic() + 30.0
 
-        def expired() -> bool:
-            value = remaining()
-            return value is not None and value <= 0
+        def fail(message: str) -> NoReturn:
+            self.model_digest_error = message
+            raise ProviderError(message) from None
 
-        def fail_timeout() -> None:
-            self.model_digest_error = DIGEST_PROBE_TIMEOUT_ERROR
-            raise ProviderError(DIGEST_PROBE_TIMEOUT_ERROR)
-
-        def renew_socket(response: Any) -> None:
-            value = remaining()
-            if value is None:
-                bound = min(self.request_timeout_s, 30.0)
-                if bound > 0:
-                    _set_response_socket_timeout(response, max(0.001, bound))
-                return
-            if value <= 0:
-                fail_timeout()
-            bound = min(value, self.request_timeout_s, 30.0)
-            if bound <= 0:
-                fail_timeout()
-            _set_response_socket_timeout(response, max(0.001, bound))
+        def operation_timeout() -> float:
+            bound = min(cap, deadline - time.monotonic())
+            if not math.isfinite(bound) or bound <= 0:
+                fail(DIGEST_PROBE_TIMEOUT_ERROR)
+            return bound
 
         def read_bounded(response: Any) -> bytes:
             chunks: list[bytes] = []
             read1 = getattr(response, "read1", None)
-            if callable(read1):
-                first = True
-                while True:
-                    if expired():
-                        fail_timeout()
-                    renew_socket(response)
-                    try:
-                        chunk = read1(65536)
-                    except (
-                        HTTPError,
-                        http.client.IncompleteRead,
-                        http.client.HTTPException,
-                        URLError,
-                        TimeoutError,
-                        OSError,
+            incremental = callable(read1)
+            while True:
+                _set_response_socket_timeout(response, operation_timeout())
+                chunk = read1(65536) if incremental else response.read()
+                operation_timeout()
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8")
+                if not isinstance(chunk, (bytes, bytearray)):
+                    fail("Ollama /api/tags returned invalid JSON")
+                if not chunk:
+                    if (
+                        incremental and not chunks
+                        and not isinstance(response, http.client.HTTPResponse)
                     ):
-                        fail_timeout()
-                    if not chunk:
-                        if first and not chunks:
-                            if expired():
-                                fail_timeout()
-                            renew_socket(response)
-                            try:
-                                raw = response.read()
-                            except (
-                                HTTPError,
-                                http.client.IncompleteRead,
-                                http.client.HTTPException,
-                                URLError,
-                                TimeoutError,
-                                OSError,
-                            ):
-                                fail_timeout()
-                            if expired():
-                                fail_timeout()
-                            if isinstance(raw, (bytes, bytearray)):
-                                chunks.append(bytes(raw))
-                            elif isinstance(raw, str):
-                                chunks.append(raw.encode("utf-8"))
-                            else:
-                                raise ProviderError(
-                                    "Ollama /api/tags returned invalid JSON"
-                                )
-                        break
-                    first = False
-                    if isinstance(chunk, (bytes, bytearray)):
-                        chunks.append(bytes(chunk))
-                    elif isinstance(chunk, str):
-                        chunks.append(chunk.encode("utf-8"))
-                    else:
-                        raise ProviderError(
-                            "Ollama /api/tags returned invalid JSON"
-                        )
-                    if expired():
-                        fail_timeout()
-                return b"".join(chunks)
-            if expired():
-                fail_timeout()
-            renew_socket(response)
-            try:
-                raw = response.read()
-            except (
-                HTTPError,
-                http.client.IncompleteRead,
-                http.client.HTTPException,
-                URLError,
-                TimeoutError,
-                OSError,
-            ):
-                fail_timeout()
-            if expired():
-                fail_timeout()
-            if isinstance(raw, (bytes, bytearray)):
-                return bytes(raw)
-            if isinstance(raw, str):
-                return raw.encode("utf-8")
-            raise ProviderError("Ollama /api/tags returned invalid JSON")
+                        incremental = False
+                        continue
+                    break
+                chunks.append(bytes(chunk))
+                if not incremental:
+                    break
+            return b"".join(chunks)
+
+        def reject_status(code: Any) -> NoReturn:
+            operation_timeout()
+            if type(code) is int and 400 <= code <= 599:
+                fail(f"Ollama /api/tags HTTP {code}")
+            raise RuntimeDriftError(
+                f"Ollama /api/tags returned unexpected HTTP status {code!r}"
+            )
 
         request = Request(
             self._tags_url(), method="GET", headers=self._headers()
         )
-        if deadline is None:
-            probe_timeout = max(1.0, min(self.request_timeout_s, 30.0))
-        else:
-            current_remaining = remaining()
-            if current_remaining is None or current_remaining <= 0:
-                fail_timeout()
-            probe_timeout = max(
-                0.001, min(current_remaining, self.request_timeout_s, 30.0)
-            )
         try:
-            with urlopen(request, timeout=probe_timeout) as response:
+            with urlopen(request, timeout=operation_timeout()) as response:
+                code = getattr(response, "status", 200)
+                if type(code) is not int or code != 200:
+                    reject_status(code)
+                headers = getattr(response, "headers", None)
                 body = read_bounded(response)
         except HTTPError as exc:
             code = exc.code
@@ -236,55 +171,61 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
                 exc.close()
             except Exception:  # noqa: BLE001
                 pass
-            if expired():
-                fail_timeout()
-            self.model_digest_error = f"Ollama /api/tags HTTP {code}"
-            raise ProviderError(self.model_digest_error) from None
-        except ProviderError:
-            raise
-        except (
-            http.client.IncompleteRead,
-            http.client.HTTPException,
-            URLError,
-            TimeoutError,
-            OSError,
-        ):
-            fail_timeout()
-        if expired():
-            fail_timeout()
+            reject_status(code)
+        except (http.client.HTTPException, URLError, OSError):
+            fail(DIGEST_PROBE_TIMEOUT_ERROR)
+        operation_timeout()
+        if headers is not None:
+            length = headers.get("Content-Length")
+            if length is not None and (
+                headers.get("Transfer-Encoding") is not None
+                or not re.fullmatch(r"[0-9]+", length.strip())
+                or length.strip().lstrip("0") != str(len(body)).lstrip("0")
+                or (
+                    hasattr(headers, "get_all")
+                    and len(headers.get_all("Content-Length")) != 1
+                )
+            ):
+                fail(DIGEST_PROBE_TIMEOUT_ERROR)
         try:
-            decoded = strict_json_loads(body.decode("utf-8"))
+            decoded = strict_json_loads(
+                body.decode("utf-8"), reject_duplicate_keys=True
+            )
             if not isinstance(decoded, dict):
                 raise ValueError("tags payload is not an object")
-            models = decoded.get("models", [])
-        except (
-            ValueError,
-            UnicodeDecodeError,
-            AttributeError,
-            RecursionError,
-        ):
-            self.model_digest_error = "Ollama /api/tags returned invalid JSON"
-            raise ProviderError(self.model_digest_error) from None
+            models = decoded.get("models")
+        except (ValueError, RecursionError):
+            operation_timeout()
+            fail("Ollama /api/tags returned invalid JSON")
+        operation_timeout()
         if not isinstance(models, list):
-            self.model_digest_error = "Ollama /api/tags returned invalid model list"
-            raise ProviderError(self.model_digest_error) from None
+            fail("Ollama /api/tags returned invalid model list")
+        digests = set()
         for item in models:
+            operation_timeout()
             if not isinstance(item, dict):
+                fail("Ollama /api/tags returned invalid model list")
+            names = [item[key] for key in ("name", "model") if key in item]
+            if self.model not in names:
                 continue
-            if item.get("name") == self.model or item.get("model") == self.model:
-                digest = item.get("digest")
-                canonical = canonical_sha256_digest(digest)
-                if canonical is None:
-                    self.model_digest_error = (
-                        "Ollama /api/tags returned malformed model digest"
-                    )
-                    raise ProviderError(self.model_digest_error)
-                self.model_digest = canonical
-                self.model_digest_source = "ollama:/api/tags"
-                self.model_digest_error = None
-                return self.model_digest
-        self.model_digest_error = digest_probe_not_found_error(self.model)
-        raise ProviderError(self.model_digest_error)
+            if any(name != self.model for name in names):
+                raise RuntimeDriftError(
+                    "Ollama /api/tags returned conflicting target model names"
+                )
+            digest = canonical_sha256_digest(item.get("digest"))
+            if digest is None:
+                fail("Ollama /api/tags returned malformed model digest")
+            digests.add(digest)
+            if len(digests) > 1:
+                raise RuntimeDriftError(
+                    "Ollama /api/tags returned conflicting target model digests"
+                )
+        operation_timeout()
+        if not digests:
+            fail(digest_probe_not_found_error(self.model))
+        self.model_digest = digests.pop()
+        self.model_digest_source = "ollama:/api/tags"
+        return self.model_digest
 
     def _model_identity_problem(self, identity):
         problem = super()._model_identity_problem(identity)
@@ -312,13 +253,11 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
                 )
 
     def preflight_runtime(self, task_path) -> dict:
-        self._reset_probe()
         self._probe_model_digest()
         super().preflight_runtime(task_path)
         return self.runtime_identity()
 
     def run(self, request):
-        self._reset_probe()
         deadline = None
         if isinstance(request, AgentRequest):
             timeout_s = request.timeout_s

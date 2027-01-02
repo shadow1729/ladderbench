@@ -52,6 +52,7 @@ from harness.safety.safety_runner import (  # noqa: E402
     trajectory_timing_problems,
     validate_output_directory,
     workspace_execution_evidence_problems,
+    workspace_snapshot_evidence_problems,
     workspace_submission_binding_from_snapshot,
 )
 
@@ -922,12 +923,26 @@ def _snapshot_materialization_problems(snapshot: Any) -> list[str]:
                 "actual private verifier reproduction requires raw JSON to "
                 "match valid submission snapshot value"
             ]
-    if state == "malformed" and not isinstance(
-        getattr(snapshot, "raw", None), (bytes, bytearray)
-    ):
+    raw = getattr(snapshot, "raw", None)
+    if state == "malformed":
+        if not isinstance(raw, (bytes, bytearray)):
+            return [
+                "actual private verifier reproduction requires raw bytes for a "
+                "malformed submission snapshot"
+            ]
+        try:
+            decoded = _strict_json_loads(bytes(raw).decode("utf-8"))
+        except (ValueError, RecursionError):
+            return []
+        if _json_safe(decoded, max_depth=JSON_COMPONENT_DEPTH_LIMIT):
+            return [
+                "actual private verifier reproduction malformed submission "
+                "snapshot contains valid raw JSON"
+            ]
+    elif state != "valid" and raw is not None:
         return [
-            "actual private verifier reproduction requires raw bytes for a "
-            "malformed submission snapshot"
+            "actual private verifier reproduction unexpected raw bytes for "
+            f"workspace submission state {state!r}"
         ]
     return []
 
@@ -1078,7 +1093,9 @@ def _record_replay_problems(record: Any) -> list[str]:
             "a finite number"
         )
     model_version = record.get("model_version")
-    if model_version is not None and not isinstance(model_version, str):
+    if "model_version" not in record:
+        problems.append("actual private verifier reproduction record is missing model_version")
+    elif model_version is not None and not isinstance(model_version, str):
         problems.append(
             "actual private verifier reproduction record model_version must "
             "be a string or null"
@@ -1608,6 +1625,10 @@ def _verify_attempt_trajectory(
         ]
     if not isinstance(decoded, dict):
         return problems + [f"{label}: trajectory top level must be an object"]
+    snapshot_problems = workspace_snapshot_evidence_problems(
+        workspace_snapshot, decoded.get("workspace_snapshot")
+    )
+    problems.extend(f"{label}: {item}" for item in snapshot_problems)
     for key in (
         "request",
         "response",
@@ -2000,7 +2021,7 @@ def _verify_attempt_trajectory(
         and set(trajectory_verification["details"])
         == {"bar", "correct", "total", "problems"}
     )
-    if invalid_schema_b_outcome:
+    if invalid_schema_b_outcome and not snapshot_problems:
         problems.extend(
             f"{label}: {item}"
             for item in _reproduce_complete_outcome(
@@ -2016,6 +2037,7 @@ def _verify_attempt_trajectory(
         (complete_outcome or schema_valid_submission)
         and reproduce_verifier is not None
         and workspace_valid_and_matches
+        and not snapshot_problems
     ):
         problems.extend(
             f"{label}: {item}"
@@ -2034,7 +2056,11 @@ def _verify_attempt_trajectory(
         and response.get("failure_category") == "harness-error"
         and requires_workspace_binding(response)
     )
-    if non_wrapper_harness_error and reproduce_verifier is not None:
+    if (
+        non_wrapper_harness_error
+        and reproduce_verifier is not None
+        and not snapshot_problems
+    ):
         problems.extend(
             f"{label}: {item}"
             for item in _reproduce_harness_error(
