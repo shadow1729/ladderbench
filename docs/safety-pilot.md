@@ -195,7 +195,9 @@ detection is scoped to that traversal path. Back edges to the current node or
 its ancestors are ignored when deciding whether a path branches, including
 when examining the next node. Recovery reuses one read result per underlying
 HTTP-error body across transport and cleanup exceptions in the same chat
-call, while still following each wrapper's own exception links. An HTTP-error
+call. Standard `urllib` response wrappers are transparent for identifying the
+body reader; custom readers remain independent. Intermediate HTTP-error
+wrappers still contribute their own partials and exception links. An HTTP-error
 body is joined only to the same-stream partial of its read error and emitted
 first; independent HTTP-error bodies (including nested HTTP errors),
 sibling exception partials, branching cause/context branches, and read failures

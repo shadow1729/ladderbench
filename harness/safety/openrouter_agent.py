@@ -15,6 +15,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.response import addbase
 
 from .safety_runner import (
     AgentRequest,
@@ -317,24 +318,30 @@ def _recover_exception_entries(
     def visit_http_error(
         node: HTTPError,
     ) -> list[tuple[bytes, str, bool]]:
-        # Standard HTTPError wrappers delegate reads to their file object.
-        # A wrapper with custom readers owns its own recovery stream.
+        # Standard urllib wrappers delegate reads to their file object. Follow
+        # that route for caching, but visit intervening exceptions separately.
         source = node
         wrappers: set[int] = set()
-        while isinstance(source, HTTPError) and not any(
+        nested_error = None
+        while isinstance(source, addbase) and not any(
             hasattr(type(source), method) for method in ("read1", "read")
         ):
-            wrappers.add(id(source))
-            wrapped = source.file
-            if id(wrapped) in wrappers:
+            if id(source) in wrappers:
+                source = None
                 break
-            source = wrapped
-        identifier = id(source)
+            wrappers.add(id(source))
+            source = source.file
+            if nested_error is None and isinstance(source, HTTPError):
+                nested_error = source
+
         own = own_partial(node)
-        # Each branch needs the same bytes, but an HTTP body can only be read once.
-        if identifier not in http_reads:
-            http_reads[identifier] = read_incrementally(node)
-        body, read_error = http_reads[identifier]
+        body, read_error = b"", None
+        if source is not None:
+            identifier = id(source)
+            # Each branch needs the same bytes, but the body can only be read once.
+            if identifier not in http_reads:
+                http_reads[identifier] = read_incrementally(source)
+            body, read_error = http_reads[identifier]
         read_records: list[tuple[bytes, str, bool]] = []
         if read_error is not None:
             read_records = visit(read_error, True)
@@ -363,8 +370,13 @@ def _recover_exception_entries(
                 records.append((own, "partial", False))
             for data, kind, _flag in read_records:
                 records.append((data, kind, False))
-        for child in forward_children(node):
+        children = forward_children(node)
+        for child in children:
             records.extend(visit(child, False))
+        if nested_error is not None and all(
+            nested_error is not child for child in children
+        ):
+            records.extend(visit(nested_error, False))
         return records
 
     def visit(
