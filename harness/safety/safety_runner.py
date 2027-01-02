@@ -2818,6 +2818,25 @@ def adapter_response_metadata_problem(response: Any) -> str | None:
         return "adapter returned an invalid response object"
     if response.status not in {"complete", "error"}:
         return f"adapter returned unsupported status {response.status!r}"
+    if not isinstance(response.artifact_valid, bool):
+        return "adapter returned non-boolean artifact_valid"
+    if response.status == "complete":
+        if response.artifact_valid is not True:
+            return "adapter returned complete response with artifact_valid false"
+        if response.failure_category is not None:
+            return "adapter returned complete response with failure_category"
+        if response.error is not None:
+            return "adapter returned complete response with error"
+    else:
+        if response.artifact_valid is not False:
+            return "adapter returned error response with artifact_valid true"
+        if response.failure_category not in {
+            "provider-error",
+            "harness-error",
+            "timeout",
+            "other",
+        }:
+            return "adapter returned unsupported failure_category"
     if response.model_version is not None and not isinstance(
         response.model_version, str
     ):
@@ -2845,6 +2864,13 @@ def adapter_response_metadata_problem(response: Any) -> str | None:
         return "adapter returned an empty error message"
     if not isinstance(response.artifacts, dict):
         return "adapter returned non-object artifacts"
+    if any(not isinstance(name, str) for name in response.artifacts):
+        return "adapter returned non-string artifact names"
+    if any(
+        not json_safe(value, max_depth=JSON_COMPONENT_DEPTH_LIMIT)
+        for value in response.artifacts.values()
+    ):
+        return "adapter returned non-JSON-safe finite artifacts"
     return None
 
 

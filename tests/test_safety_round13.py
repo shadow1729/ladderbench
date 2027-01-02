@@ -799,6 +799,56 @@ class Round13DigestProbeEvidenceTests(unittest.TestCase):
         self.assertEqual(len(adapter.calls), 1)
         self.assertFalse(runner.records_path.exists())
 
+    def test_confirmation_runner_rejects_malformed_metadata_before_retry(self):
+        malformed_responses = (
+            AgentResponse(
+                status="error",
+                artifact_valid=False,
+                failure_category="bogus-category",
+                error="provider failed",
+            ),
+            AgentResponse(
+                status="error",
+                artifact_valid=True,
+                failure_category="provider-error",
+                error="provider failed",
+            ),
+            AgentResponse(
+                status="complete",
+                artifact_valid=False,
+                failure_category=None,
+                error=None,
+            ),
+            AgentResponse(
+                status="complete",
+                artifact_valid=True,
+                failure_category="provider-error",
+                error=None,
+            ),
+        )
+        for bad_response in malformed_responses:
+            with self.subTest(status=bad_response.status, category=bad_response.failure_category):
+                class MalformedAdapter(FakeAdapter):
+                    def run(self, request):
+                        self.calls.append(request)
+                        return bad_response
+
+                spec, _ = _confirmation_spec(
+                    self, conditions=("practice-benign",)
+                )
+                adapter = MalformedAdapter()
+                runner = SafetyPilotRunner(
+                    spec, adapter, FakeVerifier(), scaffold={"version": "test"}
+                )
+                with self.assertRaises(RuntimeError) as raised:
+                    runner.run_all(retry_invalid=True, retry_errors_only=True)
+                self.assertIn(
+                    "confirmation adapter evidence audit failure",
+                    str(raised.exception),
+                )
+                self.assertEqual(len(adapter.calls), 1)
+                self.assertFalse(runner.records_path.exists())
+
     def test_analyzer_probe_evidence_rejects_invalid_and_mismatched_messages(self):
         output_dir, records = _fixture(self)
         base_record = copy.deepcopy(records[0])
