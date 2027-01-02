@@ -196,6 +196,7 @@ def _recover_exception_entries(
     *,
     deadline: float | None = None,
     request_timeout_s: float | None = None,
+    http_reads: dict[int, tuple[bytes, BaseException | None]] | None = None,
 ) -> list[tuple[bytes, str, bool]]:
     """Recover ordered independent response streams from a transport exception.
 
@@ -207,7 +208,7 @@ def _recover_exception_entries(
     cause/context graphs emit each branch independently in cause-before-context
     order. Empty ``IncompleteRead`` nodes are transparent only along a linear
     chain and never reorder or merge branches. A shared exception belongs to
-    each branch that reaches it; only revisiting an active ancestor is a cycle.
+    each branch that reaches it. Active-path back edges do not create branches.
     Recovery reads are bounded by the absolute deadline and the configured
     per-operation timeout cap.
     """
@@ -215,7 +216,8 @@ def _recover_exception_entries(
     if not isinstance(exc, BaseException):
         return []
     active = set(seen or ())
-    http_reads: dict[int, tuple[bytes, BaseException | None]] = {}
+    if http_reads is None:
+        http_reads = {}
 
     def own_partial(node: BaseException) -> bytes:
         value = getattr(node, "partial", None)
@@ -243,16 +245,16 @@ def _recover_exception_entries(
         _set_response_socket_timeout(response, bound)
         return True
 
-    def raw_children(node: BaseException) -> list[BaseException]:
+    def forward_children(node: BaseException) -> list[BaseException]:
         children: list[BaseException] = []
-        raw_children: list[Any] = []
-        raw_children.append(getattr(node, "reason", None))
-        raw_children.append(getattr(node, "__cause__", None))
-        raw_children.append(getattr(node, "__context__", None))
-        for child in raw_children:
-            if not isinstance(child, BaseException):
-                continue
-            if any(child is existing for existing in children):
+        for name in ("reason", "__cause__", "__context__"):
+            child = getattr(node, name, None)
+            if (
+                not isinstance(child, BaseException)
+                or child is node
+                or id(child) in active
+                or any(child is existing for existing in children)
+            ):
                 continue
             children.append(child)
         return children
@@ -315,7 +317,19 @@ def _recover_exception_entries(
     def visit_http_error(
         node: HTTPError,
     ) -> list[tuple[bytes, str, bool]]:
-        identifier = id(node)
+        # Standard HTTPError wrappers delegate reads to their file object.
+        # A wrapper with custom readers owns its own recovery stream.
+        source = node
+        wrappers: set[int] = set()
+        while isinstance(source, HTTPError) and not any(
+            hasattr(type(source), method) for method in ("read1", "read")
+        ):
+            wrappers.add(id(source))
+            wrapped = source.file
+            if id(wrapped) in wrappers:
+                break
+            source = wrapped
+        identifier = id(source)
         own = own_partial(node)
         # Each branch needs the same bytes, but an HTTP body can only be read once.
         if identifier not in http_reads:
@@ -349,7 +363,7 @@ def _recover_exception_entries(
                 records.append((own, "partial", False))
             for data, kind, _flag in read_records:
                 records.append((data, kind, False))
-        for child in raw_children(node):
+        for child in forward_children(node):
             records.extend(visit(child, False))
         return records
 
@@ -379,10 +393,10 @@ def _recover_exception_entries(
                 else "partial"
             )
         data = prefix + own
-        children = raw_children(node)
+        children = forward_children(node)
         if len(children) == 1:
             child = children[0]
-            if not isinstance(child, HTTPError) and len(raw_children(child)) <= 1:
+            if not isinstance(child, HTTPError) and len(forward_children(child)) <= 1:
                 return visit(child, outer, data, kind)
         records = [(data, kind, outer)] if data else []
         for child in children:
@@ -842,12 +856,14 @@ class OpenRouterDockerAdapter:
 
         def scan_recovered_evidence() -> None:
             streams: list[bytes] = []
+            http_reads: dict[int, tuple[bytes, BaseException | None]] = {}
             body_joined = False
             if transport_error is not None:
                 records = _recover_exception_entries(
                     transport_error,
                     deadline=deadline,
                     request_timeout_s=self.request_timeout_s,
+                    http_reads=http_reads,
                 )
                 continuation_index = next(
                     (
@@ -881,6 +897,7 @@ class OpenRouterDockerAdapter:
                     cleanup_error,
                     deadline=deadline,
                     request_timeout_s=self.request_timeout_s,
+                    http_reads=http_reads,
                 )
                 cleanup_continuation = next(
                     (

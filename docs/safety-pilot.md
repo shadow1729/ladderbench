@@ -191,8 +191,11 @@ Linear partial chains are joined within their own stream, even within an
 independent branch. A parent partial is never joined into a branching child;
 an independent wrapper cannot acquire outer-stream ownership. Shared exception
 nodes are visited along each branch that can reconstruct a stream; cycle
-detection is scoped to that traversal path. A shared HTTP-error body is read
-once and reused as evidence. An HTTP-error
+detection is scoped to that traversal path. Back edges to the current node or
+its ancestors are ignored when deciding whether a path branches, including
+when examining the next node. Recovery reuses one read result per underlying
+HTTP-error body across transport and cleanup exceptions in the same chat
+call, while still following each wrapper's own exception links. An HTTP-error
 body is joined only to the same-stream partial of its read error and emitted
 first; independent HTTP-error bodies (including nested HTTP errors),
 sibling exception partials, branching cause/context branches, and read failures
