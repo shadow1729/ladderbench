@@ -206,14 +206,16 @@ def _recover_exception_entries(
     preserve ownership along a single linear path, while branching
     cause/context graphs emit each branch independently in cause-before-context
     order. Empty ``IncompleteRead`` nodes are transparent only along a linear
-    chain and never reorder or merge branches. Recovery reads are bounded by
-    the absolute deadline and the configured per-operation timeout cap.
+    chain and never reorder or merge branches. A shared exception belongs to
+    each branch that reaches it; only revisiting an active ancestor is a cycle.
+    Recovery reads are bounded by the absolute deadline and the configured
+    per-operation timeout cap.
     """
 
     if not isinstance(exc, BaseException):
         return []
-    if seen is None:
-        seen = set()
+    active = set(seen or ())
+    http_reads: dict[int, tuple[bytes, BaseException | None]] = {}
 
     def own_partial(node: BaseException) -> bytes:
         value = getattr(node, "partial", None)
@@ -314,11 +316,11 @@ def _recover_exception_entries(
         node: HTTPError,
     ) -> list[tuple[bytes, str, bool]]:
         identifier = id(node)
-        if identifier in seen:
-            return []
-        seen.add(identifier)
         own = own_partial(node)
-        body, read_error = read_incrementally(node)
+        # Each branch needs the same bytes, but an HTTP body can only be read once.
+        if identifier not in http_reads:
+            http_reads[identifier] = read_incrementally(node)
+        body, read_error = http_reads[identifier]
         read_records: list[tuple[bytes, str, bool]] = []
         if read_error is not None:
             read_records = visit(read_error, True)
@@ -355,11 +357,20 @@ def _recover_exception_entries(
         node: BaseException, outer: bool,
         prefix: bytes = b"", prefix_kind: str = "partial",
     ) -> list[tuple[bytes, str, bool]]:
-        if id(node) in seen:
+        identifier = id(node)
+        if identifier in active:
             return [(prefix, prefix_kind, outer)] if prefix else []
+        active.add(identifier)
+        try:
+            return visit_active(node, outer, prefix, prefix_kind)
+        finally:
+            active.remove(identifier)
+
+    def visit_active(
+        node: BaseException, outer: bool, prefix: bytes, prefix_kind: str
+    ) -> list[tuple[bytes, str, bool]]:
         if isinstance(node, HTTPError):
             return visit_http_error(node)
-        seen.add(id(node))
         own = own_partial(node)
         kind = prefix_kind
         if own:

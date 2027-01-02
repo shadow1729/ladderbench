@@ -4133,7 +4133,9 @@ class SafetyPilotRunner:
                     "depth-bounded data"
                 )
             problems.extend(token_usage_problems(response.get("usage")))
-            if not strict_json_equal(
+            if "model_version" not in response:
+                problems.append("trajectory response is missing model_version")
+            elif not strict_json_equal(
                 response.get("model_version"), record.get("model_version")
             ):
                 problems.append(

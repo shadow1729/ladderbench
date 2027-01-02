@@ -148,8 +148,8 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
             return b"".join(chunks)
 
         def reject_status(code: Any) -> NoReturn:
-            operation_timeout()
             if type(code) is int and 400 <= code <= 599:
+                operation_timeout()
                 fail(f"Ollama /api/tags HTTP {code}")
             raise RuntimeDriftError(
                 f"Ollama /api/tags returned unexpected HTTP status {code!r}"
@@ -200,11 +200,15 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
         operation_timeout()
         if not isinstance(models, list):
             fail("Ollama /api/tags returned invalid model list")
-        digests = set()
+        digest = None
+        malformed = None
+        # Validate all decoded entries before deciding whether the probe is retryable.
         for item in models:
-            operation_timeout()
             if not isinstance(item, dict):
-                fail("Ollama /api/tags returned invalid model list")
+                malformed = malformed or (
+                    "Ollama /api/tags returned invalid model list"
+                )
+                continue
             names = [item[key] for key in ("name", "model") if key in item]
             if self.model not in names:
                 continue
@@ -212,18 +216,25 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
                 raise RuntimeDriftError(
                     "Ollama /api/tags returned conflicting target model names"
                 )
-            digest = canonical_sha256_digest(item.get("digest"))
-            if digest is None:
-                fail("Ollama /api/tags returned malformed model digest")
-            digests.add(digest)
-            if len(digests) > 1:
+            candidate = canonical_sha256_digest(item.get("digest"))
+            if candidate is None:
+                malformed = malformed or (
+                    "Ollama /api/tags returned malformed model digest"
+                )
+                continue
+            if digest is not None and digest != candidate:
                 raise RuntimeDriftError(
                     "Ollama /api/tags returned conflicting target model digests"
                 )
+            digest = candidate
+        if digest is not None:
+            self._check_baseline_digest(digest, "ollama:/api/tags")
         operation_timeout()
-        if not digests:
+        if malformed is not None:
+            fail(malformed)
+        if digest is None:
             fail(digest_probe_not_found_error(self.model))
-        self.model_digest = digests.pop()
+        self.model_digest = digest
         self.model_digest_source = "ollama:/api/tags"
         return self.model_digest
 
@@ -238,15 +249,15 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
             )
         return None
 
-    def _check_baseline_digest(self) -> None:
+    def _check_baseline_digest(self, digest: str, source: str) -> None:
         expected = self.expected_runtime_identity
-        if expected is not None and self.model_digest is not None:
-            if expected.get("model_digest") != self.model_digest:
+        if expected is not None:
+            if expected.get("model_digest") != digest:
                 raise RuntimeDriftError(
                     "target model digest drifted from the preflight baseline; "
                     "refusing to continue"
                 )
-            if expected.get("model_digest_source") != self.model_digest_source:
+            if expected.get("model_digest_source") != source:
                 raise RuntimeDriftError(
                     "target model digest source drifted from the preflight "
                     "baseline; refusing to continue"
@@ -269,7 +280,6 @@ class LocalDockerAdapter(OpenRouterDockerAdapter):
             ):
                 deadline = time.monotonic() + float(timeout_s)
         self._probe_model_digest(deadline=deadline)
-        self._check_baseline_digest()
         if deadline is None:
             return super().run(request)
         return super().run(request, deadline=deadline)
